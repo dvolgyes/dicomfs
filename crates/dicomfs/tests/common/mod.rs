@@ -29,6 +29,7 @@ pub(crate) fn settings(upload: Option<Uploading>) -> Settings {
         clock: Arc::new(SystemClock),
         upload,
         read_ahead: 0,
+        max_instance: 4096 << 20,
     }
 }
 

@@ -11,6 +11,7 @@ publish.workspace = true
 fake = ["dep:dicomfs-testkit"]
 
 [dependencies]
+async-trait.workspace = true
 clap = { workspace = true, features = ["derive"] }
 dicomfs-cache.workspace = true
 dicomfs-core.workspace = true

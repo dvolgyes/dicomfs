@@ -16,6 +16,7 @@ use tokio::{runtime::Handle, sync::oneshot};
 
 use crate::{
     fs::{Fs, Prefetch, Setup},
+    limit::Limited,
     writes::{Uploading, Writes},
 };
 
@@ -38,6 +39,8 @@ pub struct Settings {
     /// Most files of a directory fetched ahead of a reader that opens them in order; 0 turns
     /// read-ahead off.
     pub read_ahead: usize,
+    /// Most bytes of one instance from the server; a larger one fails with `EFBIG`.
+    pub max_instance: u64,
 }
 
 /// A mounted filesystem. Dropping it unmounts.
@@ -65,7 +68,8 @@ pub fn mount(
         Some(o) => Some(Disk::open(o, backend.id())?),
         None => None,
     };
-    let mut cached = CachedBackend::new(backend, settings.cache, settings.clock);
+    let limited = Arc::new(Limited::new(backend, settings.max_instance));
+    let mut cached = CachedBackend::new(limited, settings.cache, settings.clock);
     if let Some(d) = disk {
         cached = cached.with_disk(d);
     }

@@ -39,6 +39,7 @@ struct Mounted {
     max_bytes: u64,
     verify: bool,
     read_ahead: usize,
+    max_instance: u64,
 }
 
 /// Mounts with listings that expire at once, so that the backend sees every listing request
@@ -86,6 +87,7 @@ fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<
         max_bytes: 1 << 30,
         verify: false,
         read_ahead: 0,
+        max_instance: 4096 << 20,
     };
     m.start(limit, cache, disk);
     Some(m)
@@ -118,6 +120,7 @@ impl Mounted {
                 verify: self.verify,
             }),
             read_ahead: self.read_ahead,
+            max_instance: self.max_instance,
         };
         let backend = self.backend.clone();
         let mount = dicomfs::mount(backend, self.dir.path(), settings, self.rt.handle().clone())
@@ -1147,4 +1150,18 @@ fn files_opened_in_order_are_fetched_ahead() {
         expected,
         "the files fetched ahead were fetched again"
     );
+}
+
+#[test]
+fn an_instance_above_the_size_limit_fails_with_efbig() {
+    let Some(mut m) = mounted(100) else { return };
+    let k = first_key();
+    let content = Archive::standard().content(&k).expect("content").to_vec();
+    let size = content.len() as u64;
+    m.max_instance = size - 1;
+    m.start(100, Policy::default(), None);
+    assert_eq!(errno(fs::read(m.file(&k))), Some(Errno::EFBIG));
+    m.max_instance = size;
+    m.start(100, Policy::default(), None);
+    assert_eq!(fs::read(m.file(&k)).expect("read"), content);
 }

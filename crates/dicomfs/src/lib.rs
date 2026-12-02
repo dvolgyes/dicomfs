@@ -4,6 +4,7 @@ mod ahead;
 mod errno;
 mod fs;
 mod inodes;
+mod limit;
 mod mount;
 mod writes;
 

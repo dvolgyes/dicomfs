@@ -592,6 +592,7 @@ dependencies = [
 name = "dicomfs"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "dicom-dictionary-std",
  "dicomfs-cache",

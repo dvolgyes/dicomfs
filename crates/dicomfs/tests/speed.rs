@@ -285,6 +285,7 @@ impl<B: Backend + Upload + 'static> Bench<B> {
                 ..base.tree
             },
             read_ahead: usize::try_from(self.load.read_ahead).expect("read-ahead window"),
+            max_instance: 4096 << 20,
             ..base
         };
         dicomfs::mount(self.b.clone(), at, s, self.rt.handle().clone()).expect("mount")

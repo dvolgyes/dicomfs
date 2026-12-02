@@ -67,6 +67,11 @@ pub(crate) struct MountArgs {
     /// `cp -r` does; 0 turns read-ahead off.
     #[arg(long, default_value_t = 4)]
     pub(crate) read_ahead: usize,
+    /// Largest DICOM file read from the server, in MiB (1 MiB = 1048576 bytes), from 1 to
+    /// 4096; a larger file fails with EFBIG. The default is the 4 GiB limit of the 32-bit DICOM
+    /// length fields. A file is held in memory while it is read.
+    #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u64).range(1..=4096))]
+    pub(crate) max_instance_mb: u64,
     /// Shows `upload/`: files written there are stored on the server. Without it the mount is
     /// read-only.
     #[arg(long)]
@@ -433,6 +438,19 @@ mod tests {
     fn the_mount_is_read_only_unless_upload_is_given() {
         assert!(!mount(&[]).upload);
         assert!(mount(&["--upload"]).upload);
+    }
+
+    #[test]
+    fn the_instance_limit_is_whole_mib_from_1_to_4096() {
+        assert_eq!(mount(&[]).max_instance_mb, 4096);
+        assert_eq!(mount(&["--max-instance-mb=64"]).max_instance_mb, 64);
+        for bad in ["0", "4097", "1.5", "64MiB"] {
+            let flag = format!("--max-instance-mb={bad}");
+            assert!(
+                Cli::try_parse_from(["dicomfs", "mount", "/m", &flag]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

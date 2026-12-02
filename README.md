@@ -233,6 +233,7 @@ It is off by default.
 | `--kernel-ttl TIME` | 60s | How long the kernel keeps names and attributes |
 | `--max-idle-inodes N` | 100000 | Most inode numbers kept for nodes the kernel holds no reference to |
 | `--read-ahead N` | 4 | Most files of a directory fetched ahead of a reader that opens them in order; 0 turns it off |
+| `--max-instance-mb N` | 4096 | Largest DICOM file read from the server, in MiB, from 1 to 4096; a larger file fails with `EFBIG` |
 | `--global-ttl TIME` | 2m | Validity of global listings |
 | `--active-ttl TIME` | 1m | Validity of scoped listings while active |
 | `--quiet-window TIME` | 1h | Time without a change after which a scope is quiet |
@@ -257,8 +258,11 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
 
 ## Known limits
 
-- An instance is held in memory while it is read, and dicomfs has no size limit for one instance.
-  A very large instance, or a hostile server, can use much memory.
+- An instance is held in memory while it is read.
+  `--max-instance-mb` limits one instance from the server; the default, 4096 MiB, is the 4 GiB limit of the 32-bit DICOM length fields.
+  A larger instance fails with `EFBIG` after at most the limit has arrived.
+  Several open instances near the limit can still use much memory, so set a lower limit, such as 64, when the archive has no large files.
+  The limit does not apply to content that the disk cache kept from an earlier mount with a higher limit.
 - The YAML view parses instances with dicom-rs.
   A damaged length field in an instance can make dicom-rs reserve up to 4 GiB before it fails.
   dicomfs logs the error text of dicom-rs for such an instance as it is.
