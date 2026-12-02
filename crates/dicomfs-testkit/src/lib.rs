@@ -94,18 +94,9 @@ mod tests {
     #[tokio::test]
     async fn updates_change_later_answers() {
         let b = FakeBackend::new(Archive::default());
-        let empty = b.studies(&dicomfs_core::StudyQuery {
-            patient: None,
-            dates: None,
-            limit: 10,
-        });
-        assert_eq!(empty.await.expect("studies").items.len(), 0);
+        let q = dicomfs_core::StudyQuery::all(10);
+        assert_eq!(b.studies(&q).await.expect("studies").items.len(), 0);
         b.update(|a| *a = Archive::standard());
-        let q = dicomfs_core::StudyQuery {
-            patient: None,
-            dates: None,
-            limit: 10,
-        };
         assert_eq!(b.studies(&q).await.expect("studies").items.len(), 5);
     }
 }

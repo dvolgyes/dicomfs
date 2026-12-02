@@ -50,7 +50,7 @@ async fn studies(b: &dyn Backend, a: &Archive) {
     let query = |patient, dates, limit| StudyQuery {
         patient,
         dates,
-        limit,
+        ..StudyQuery::all(limit)
     };
     let uids = |query: StudyQuery| async move {
         let listing = b.studies(&query).await.expect("studies");
@@ -89,6 +89,13 @@ async fn studies(b: &dyn Backend, a: &Archive) {
     );
     let (cut, truncated) = uids(query(None, None, 2)).await;
     assert_eq!((cut.len(), truncated), (2, true));
+    let by_uid = |u: &str| StudyQuery {
+        uid: Some(uid(u)),
+        ..StudyQuery::all(1)
+    };
+    let five = fixture_uids(&[5]);
+    assert_eq!(uids(by_uid(&five[0])).await, (five, false));
+    assert_eq!(uids(by_uid("2.25.999")).await, (vec![], false));
 }
 
 async fn hierarchy(b: &dyn Backend, a: &Archive) {

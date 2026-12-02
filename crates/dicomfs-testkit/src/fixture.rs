@@ -2,7 +2,8 @@
 //!
 //! The standard fixture covers the cases the filesystem must handle: several patients, one
 //! `PatientID` under two issuers, a name with `/`, a Japanese name, a partial study date, a
-//! pre-1970 date, a time zone offset, an SR series without numbers, and instance-level times.
+//! pre-1970 date, a time zone offset, an SR series without numbers or series time, and
+//! instance-level times.
 
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
@@ -30,6 +31,8 @@ struct StudySpec {
 #[derive(Debug, Clone, Copy)]
 struct SeriesSpec {
     modality: &'static str,
+    /// Whether the series has its own `SeriesDate` and `SeriesTime` (the study values).
+    dated: bool,
     number: Option<&'static str>,
     description: Option<&'static str>,
     instances: &'static [InstanceSpec],
@@ -61,6 +64,7 @@ const STUDIES: &[StudySpec] = &[
         series: &[
             SeriesSpec {
                 modality: "CT",
+                dated: true,
                 number: Some("2"),
                 description: Some("AXIAL"),
                 instances: &[
@@ -83,6 +87,7 @@ const STUDIES: &[StudySpec] = &[
             },
             SeriesSpec {
                 modality: "SR",
+                dated: false,
                 number: None,
                 description: None,
                 instances: &[InstanceSpec {
@@ -101,6 +106,7 @@ const STUDIES: &[StudySpec] = &[
         tz: None,
         series: &[SeriesSpec {
             modality: "MR",
+            dated: true,
             number: Some("1"),
             description: Some("T1"),
             instances: &[
@@ -124,6 +130,7 @@ const STUDIES: &[StudySpec] = &[
         tz: None,
         series: &[SeriesSpec {
             modality: "CT",
+            dated: true,
             number: Some("1"),
             description: Some("ABD"),
             instances: &[InstanceSpec {
@@ -141,6 +148,7 @@ const STUDIES: &[StudySpec] = &[
         tz: Some("+0100"),
         series: &[SeriesSpec {
             modality: "US",
+            dated: true,
             number: Some("1"),
             description: Some("CINE"),
             instances: &[InstanceSpec {
@@ -159,6 +167,7 @@ const STUDIES: &[StudySpec] = &[
         tz: None,
         series: &[SeriesSpec {
             modality: "DX",
+            dated: true,
             number: Some("1"),
             description: None,
             instances: &[InstanceSpec {
@@ -240,8 +249,10 @@ fn file(s: &StudySpec, series: &SeriesSpec, inst: &InstanceSpec, si: u32, ii: u3
         VR::LO,
         series.description.unwrap_or_default(),
     );
-    put(tags::SERIES_DATE, VR::DA, s.date);
-    put(tags::SERIES_TIME, VR::TM, s.time);
+    if series.dated {
+        put(tags::SERIES_DATE, VR::DA, s.date);
+        put(tags::SERIES_TIME, VR::TM, s.time);
+    }
     put(
         tags::INSTANCE_NUMBER,
         VR::IS,

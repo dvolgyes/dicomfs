@@ -1,6 +1,6 @@
 use jiff::civil::Date;
 
-use crate::PatientKey;
+use crate::{PatientKey, Uid};
 
 /// Query for the patient listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,10 +12,23 @@ pub struct PatientQuery {
 /// Query for a study listing. All present conditions must match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StudyQuery {
+    pub uid: Option<Uid>,
     pub patient: Option<PatientKey>,
     pub dates: Option<DateRange>,
     /// Maximum number of studies returned.
     pub limit: usize,
+}
+
+impl StudyQuery {
+    /// All studies, up to `limit`.
+    pub fn all(limit: usize) -> Self {
+        Self {
+            uid: None,
+            patient: None,
+            dates: None,
+            limit,
+        }
+    }
 }
 
 /// Inclusive range of study dates.

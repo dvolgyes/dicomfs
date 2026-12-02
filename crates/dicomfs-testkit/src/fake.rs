@@ -113,6 +113,7 @@ impl Backend for FakeBackend {
         let studies = self.enter(Op::Studies).await.studies();
         let matching = studies
             .into_iter()
+            .filter(|s| q.uid.as_ref().is_none_or(|u| *u == s.uid))
             .filter(|s| q.patient.as_ref().is_none_or(|p| *p == s.patient))
             .filter(|s| {
                 q.dates.is_none_or(|r| {

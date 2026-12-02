@@ -4,3 +4,4 @@ PN = "PN"
 [default.extend-words]
 PN = "PN"
 ABD = "ABD"
+OT = "OT"
