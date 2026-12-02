@@ -42,6 +42,22 @@ It then unmounts.
 The token comes from `--token-file` or from the environment variable `DICOMFS_TOKEN`.
 A token file must be a regular file of yours that only you can read (`chmod 600`).
 
+### Static binary
+
+```sh
+scripts/build-static.sh
+```
+
+- The script builds dicomfs for the architecture of the machine with the musl C library, in a pinned Rust Alpine image in docker, and prints the path of the binary.
+- All Rust and C dependencies, including the TLS library (aws-lc) and the C library, are in the binary.
+  The script fails if the binary needs a shared library.
+- The static binary uses the mimalloc allocator, because the musl allocator made uploads about a third slower than the glibc build.
+  With mimalloc, uploads are as fast as with glibc, and downloads are about 5 % slower.
+  The daemon uses more memory: about 600 MiB against 340 MiB for one `cp -r` of 500 files.
+- The binary runs on Linux of the same architecture, without Rust or other libraries.
+  It still needs the program `fusermount3` (package `fuse3` on most distributions), because a user without root privileges mounts a FUSE filesystem through it.
+- A tag `v<version>` makes the release workflow build the x86_64 and aarch64 binaries and put them, with their SHA-256 sums, in a draft GitHub release.
+
 ### DIMSE
 
 A DIMSE peer (a PACS that speaks the classic DICOM network protocol) is an alternative to DICOMweb:
@@ -299,6 +315,7 @@ cargo nextest run --workspace --all-features
   One set of files must fit in the memory cache (512 MiB, about 800 files), else the second `cp -r` also downloads files from the server.
   Orthanc keeps all uploaded files in RAM, about 6.2 GiB with the defaults, so that its disk writes do not disturb the measurement.
 - The mount tests need `/dev/fuse`.
+- CI (`.github/workflows/ci.yml`) runs the pre-commit hooks, clippy and the tests with all features, the profile `it`, and the static build for x86_64 and aarch64.
 
 ## License
 

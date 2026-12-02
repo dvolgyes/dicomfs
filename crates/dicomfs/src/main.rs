@@ -16,6 +16,12 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cli::{CacheCommand, Cli, Command, MountArgs};
 
+/// The allocator of the static build: musl's own maps and unmaps each large instance buffer, which
+/// made uploads about a third slower than with glibc.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
