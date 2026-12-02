@@ -211,6 +211,62 @@ fn a_truncated_listing_shows_an_empty_marker() {
     assert_eq!(fs::read(&marker).expect("read"), b"");
 }
 
+/// Lists `dir` and stats every entry, as `ls -l` does.
+fn long_listing(dir: &Path) {
+    for e in fs::read_dir(dir).expect("read_dir") {
+        fs::symlink_metadata(e.expect("entry").path()).expect("stat");
+    }
+}
+
+fn calls(b: &FakeBackend) -> usize {
+    [
+        Op::Patients,
+        Op::Studies,
+        Op::Series,
+        Op::Instances,
+        Op::Fetch,
+    ]
+    .into_iter()
+    .map(|op| b.calls(op))
+    .sum()
+}
+
+#[test]
+fn a_long_listing_costs_no_more_than_a_short_one() {
+    let Some(m) = mounted(100) else { return };
+    let dirs = [
+        m.path("studies"),
+        m.file(&first_key()).parent().expect("series").to_owned(),
+    ];
+    for d in &dirs {
+        long_listing(d);
+    }
+    let start = calls(&m.backend);
+    for d in &dirs {
+        names(d);
+    }
+    let short = calls(&m.backend) - start;
+    for d in &dirs {
+        long_listing(d);
+    }
+    let long = calls(&m.backend) - start - short;
+    assert_ne!(short, 0);
+    assert_eq!(long, short, "stats after a listing asked the backend");
+}
+
+#[test]
+fn remembered_attributes_expire_with_the_kernel_ttl() {
+    let Some(m) = mounted(100) else { return };
+    let file = m.file(&first_key());
+    long_listing(file.parent().expect("series"));
+    let before = m.backend.calls(Op::Instances);
+    fs::metadata(&file).expect("stat");
+    assert_eq!(m.backend.calls(Op::Instances), before);
+    thread::sleep(Duration::from_millis(1200));
+    fs::metadata(&file).expect("stat");
+    assert_eq!(m.backend.calls(Op::Instances), before + 1);
+}
+
 #[test]
 fn lookups_run_in_parallel() {
     let Some(m) = mounted(100) else { return };

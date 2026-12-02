@@ -7,27 +7,32 @@
 //! `st_size` ask again. Its first `open` fetches the content, opens with direct I/O (reads go
 //! to the end of the data, not to the reported size), and then invalidates the kernel's
 //! attributes, so the next `stat` shows the real size.
+//!
+//! Listings carry attributes to the kernel (READDIRPLUS). `lookup` and `getattr` answer from
+//! the listing and attributes the backend gave within the kernel TTL, so `ls -l` costs one
+//! backend listing per directory. `opendir` always asks the tree, so listing freshness stays
+//! with the layers below.
 
 use std::{
     collections::HashMap,
     ffi::OsStr,
     io,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use dicomfs_core::BackendError;
 use dicomfs_vfs::{Attr, Entry, Kind, Node, Tree};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
-    KernelConfig, LockOwner, Notifier, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, Request,
+    KernelConfig, LockOwner, Notifier, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
+    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 use tokio::runtime::Handle;
 
 use crate::{
     errno::errno,
-    inodes::{Inodes, ROOT},
+    inodes::{Inodes, ROOT, Seen},
 };
 
 const BLOCK: u32 = 4096;
@@ -55,14 +60,15 @@ struct Shared {
     state: Mutex<State>,
     notifier: Arc<OnceLock<Notifier>>,
     owner: (u32, u32),
-    ttl: Duration,
     mounted: SystemTime,
 }
+
+type Listing = Seen<Arc<[Entry]>>;
 
 #[derive(Debug)]
 struct State {
     inodes: Inodes,
-    dirs: Handles<Vec<Entry>>,
+    dirs: Handles<Listing>,
     files: Handles<Arc<[u8]>>,
 }
 
@@ -89,18 +95,24 @@ impl<T> Handles<T> {
     }
 }
 
+/// Kernel validities and attributes for one reply.
+struct Answer {
+    attr_ttl: Duration,
+    entry_ttl: Duration,
+    attr: FileAttr,
+}
+
 impl Fs {
     pub(crate) fn new(tree: Tree, s: Setup) -> Self {
         let shared = Shared {
             tree,
             state: Mutex::new(State {
-                inodes: Inodes::new(s.max_idle),
+                inodes: Inodes::new(s.max_idle, s.kernel_ttl),
                 dirs: Handles::new(),
                 files: Handles::new(),
             }),
             notifier: s.notifier,
             owner: s.owner,
-            ttl: s.kernel_ttl,
             mounted: s.mounted,
         };
         Self {
@@ -116,6 +128,15 @@ impl Fs {
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.rt.spawn(task);
     }
+
+    /// The snapshot behind a directory handle and the inode of the directory's parent.
+    fn snapshot(&self, ino: INodeNo, fh: FileHandle) -> Option<(Listing, u64)> {
+        let mut st = self.shared.state();
+        let State { inodes, dirs, .. } = &mut *st;
+        let list = dirs.open.get(&fh.0)?.clone();
+        let up = inodes.node(ino.0)?.parent().map_or(ROOT, |p| inodes.ino(p));
+        Some((list, up))
+    }
 }
 
 impl Shared {
@@ -123,26 +144,39 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Kernel validity and attributes of `ino`, recording a size that `a` reports.
-    fn attr(&self, ino: u64, a: &Attr) -> (Duration, FileAttr) {
-        let size = {
+    /// Records attributes of `ino` that the backend gave at `at` and builds the reply from
+    /// the newest attributes known.
+    fn answer(&self, ino: u64, a: &Attr, at: Instant) -> Answer {
+        let now = Instant::now();
+        let (a, left, size) = {
             let mut st = self.state();
-            if let Some(n) = a.size {
-                st.inodes.set_size(ino, n);
-            }
-            st.inodes.size(ino)
+            st.inodes.set_attr(ino, a, at);
+            let (a, at) = st
+                .inodes
+                .attr(ino, now)
+                .map_or((*a, at), |s| (s.value, s.at));
+            let left = st.inodes.left(at, now).unwrap_or(Duration::ZERO);
+            (a, left, st.inodes.size(ino))
         };
+        let attr_ttl = if a.kind == Kind::File && size.is_none() {
+            Duration::ZERO
+        } else {
+            left
+        };
+        Answer {
+            attr_ttl,
+            entry_ttl: left,
+            attr: self.file_attr(ino, &a, size),
+        }
+    }
+
+    fn file_attr(&self, ino: u64, a: &Attr, size: Option<u64>) -> FileAttr {
         let (kind, perm, nlink) = match a.kind {
             Kind::Dir => (FileType::Directory, 0o500, 2),
             Kind::File => (FileType::RegularFile, 0o400, 1),
         };
-        let ttl = if a.kind == Kind::File && size.is_none() {
-            Duration::ZERO
-        } else {
-            self.ttl
-        };
         let size = size.unwrap_or(0);
-        let attr = FileAttr {
+        FileAttr {
             ino: INodeNo(ino),
             size,
             blocks: size.div_ceil(512),
@@ -158,8 +192,14 @@ impl Shared {
             rdev: 0,
             blksize: BLOCK,
             flags: 0,
-        };
-        (ttl, attr)
+        }
+    }
+
+    /// Takes a kernel reference to the node of `e` and replies with it.
+    fn entry(&self, e: &Entry, at: Instant, reply: ReplyEntry) {
+        let ino = self.state().inodes.lookup(e.node.clone());
+        let a = self.answer(ino, &e.attr, at);
+        reply.entry_with_ttls(&a.attr_ttl, &a.entry_ttl, &a.attr, Generation(0));
     }
 
     fn failed(op: &str, e: &BackendError) -> Errno {
@@ -187,26 +227,45 @@ fn file_type(k: Kind) -> FileType {
     }
 }
 
+fn first(offset: u64) -> usize {
+    usize::try_from(offset).unwrap_or(usize::MAX)
+}
+
 impl Filesystem for Fs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if config
+            .add_capabilities(InitFlags::FUSE_DO_READDIRPLUS)
+            .is_err()
+        {
+            tracing::info!("the kernel refused READDIRPLUS; listings carry no attributes");
+        }
         config
             .add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS)
             .map_err(|_| io::Error::other("the kernel refused parallel directory operations"))
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let (Some(dir), Some(name)) = (self.node(parent), name.to_str()) else {
+        let Some(name) = name.to_str() else {
             return reply.error(Errno::ENOENT);
         };
+        let (dir, memo) = {
+            let st = self.shared.state();
+            let memo = st.inodes.listing(parent.0, Instant::now());
+            (st.inodes.node(parent.0).cloned(), memo)
+        };
+        let Some(dir) = dir else {
+            return reply.error(Errno::ENOENT);
+        };
+        if let Some(l) = memo
+            && let Ok(i) = l.value.binary_search_by(|e| e.name.as_str().cmp(name))
+        {
+            return self.shared.entry(&l.value[i], l.at, reply);
+        }
         let name = name.to_owned();
         let s = Arc::clone(&self.shared);
         self.spawn(async move {
             match s.tree.lookup(&dir, &name).await {
-                Ok(Some(e)) => {
-                    let ino = s.state().inodes.lookup(e.node);
-                    let (ttl, attr) = s.attr(ino, &e.attr);
-                    reply.entry(&ttl, &attr, Generation(0));
-                }
+                Ok(Some(e)) => s.entry(&e, Instant::now(), reply),
                 Ok(None) => reply.error(Errno::ENOENT),
                 Err(e) => reply.error(Shared::failed("lookup", &e)),
             }
@@ -218,15 +277,24 @@ impl Filesystem for Fs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        let Some(node) = self.node(ino) else {
+        let (node, memo) = {
+            let st = self.shared.state();
+            let memo = st.inodes.attr(ino.0, Instant::now());
+            (st.inodes.node(ino.0).cloned(), memo)
+        };
+        let Some(node) = node else {
             return reply.error(Errno::ENOENT);
         };
+        if let Some(m) = memo {
+            let a = self.shared.answer(ino.0, &m.value, m.at);
+            return reply.attr(&a.attr_ttl, &a.attr);
+        }
         let s = Arc::clone(&self.shared);
         self.spawn(async move {
             match s.tree.attr(&node).await {
                 Ok(Some(a)) => {
-                    let (ttl, attr) = s.attr(ino.0, &a);
-                    reply.attr(&ttl, &attr);
+                    let a = s.answer(ino.0, &a, Instant::now());
+                    reply.attr(&a.attr_ttl, &a.attr);
                 }
                 Ok(None) => reply.error(Errno::ENOENT),
                 Err(e) => reply.error(Shared::failed("getattr", &e)),
@@ -315,7 +383,15 @@ impl Filesystem for Fs {
         self.spawn(async move {
             match s.tree.children(&node).await {
                 Ok(list) => {
-                    let fh = s.state().dirs.insert(list);
+                    let list = Seen {
+                        at: Instant::now(),
+                        value: Arc::from(list),
+                    };
+                    let fh = {
+                        let mut st = s.state();
+                        st.inodes.set_listing(ino.0, list.clone());
+                        st.dirs.insert(list)
+                    };
                     reply.opened(FileHandle(fh), FopenFlags::empty());
                 }
                 Err(e) => reply.error(Shared::failed("opendir", &e)),
@@ -331,27 +407,71 @@ impl Filesystem for Fs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let mut st = self.shared.state();
-        let State { inodes, dirs, .. } = &mut *st;
-        let (Some(list), Some(node)) = (dirs.open.get(&fh.0), inodes.node(ino.0).cloned()) else {
+        let Some((list, up)) = self.snapshot(ino, fh) else {
             return reply.error(Errno::EBADF);
         };
-        let up = node.parent().map_or(ROOT, |p| inodes.ino(p));
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        for i in start..list.len() + 2 {
+        for i in first(offset)..list.value.len() + 2 {
             let (child, kind, name) = match i {
                 0 => (ino.0, FileType::Directory, "."),
                 1 => (up, FileType::Directory, ".."),
                 _ => {
-                    let e = &list[i - 2];
-                    (
-                        inodes.ino(e.node.clone()),
-                        file_type(e.attr.kind),
-                        e.name.as_str(),
-                    )
+                    let e = &list.value[i - 2];
+                    let child = self.shared.state().inodes.ino(e.node.clone());
+                    (child, file_type(e.attr.kind), e.name.as_str())
                 }
             };
             if reply.add(INodeNo(child), i as u64 + 1, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    /// Like `readdir`, with attributes. The kernel takes a reference to every entry it
+    /// receives except `.` and `..`, and ignores their attributes.
+    fn readdirplus(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let Some((list, up)) = self.snapshot(ino, fh) else {
+            return reply.error(Errno::EBADF);
+        };
+        let dir = Attr {
+            kind: Kind::Dir,
+            size: None,
+            time: self.shared.mounted,
+        };
+        for i in first(offset)..list.value.len() + 2 {
+            let off = i as u64 + 1;
+            let full = match i {
+                0 | 1 => {
+                    let (n, name) = if i == 0 { (ino.0, ".") } else { (up, "..") };
+                    let attr = self.shared.file_attr(n, &dir, None);
+                    reply.add(INodeNo(n), off, name, &Duration::ZERO, &attr, Generation(0))
+                }
+                _ => {
+                    let e = &list.value[i - 2];
+                    let child = self.shared.state().inodes.lookup(e.node.clone());
+                    let a = self.shared.answer(child, &e.attr, list.at);
+                    let full = reply.add(
+                        INodeNo(child),
+                        off,
+                        &e.name,
+                        &a.attr_ttl,
+                        &a.attr,
+                        Generation(0),
+                    );
+                    if full {
+                        self.shared.state().inodes.forget(child, 1);
+                    }
+                    full
+                }
+            };
+            if full {
                 break;
             }
         }
