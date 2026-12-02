@@ -20,7 +20,7 @@ pub struct Moment {
 }
 
 /// A patient, as derived from the studies or a patient-level query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Patient {
     pub key: PatientKey,
     /// Alphabetic group of `PatientName`, in DICOM PN form (`FAMILY^GIVEN`).
@@ -55,7 +55,7 @@ impl Patient {
 }
 
 /// A study.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Study {
     pub uid: Uid,
     pub patient: PatientKey,
@@ -74,7 +74,7 @@ pub struct Study {
 }
 
 /// A series.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Series {
     pub uid: Uid,
     pub study: Uid,
@@ -95,7 +95,7 @@ pub struct InstanceKey {
 }
 
 /// A composite instance (one stored file).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Instance {
     pub key: InstanceKey,
     pub sop_class: Option<Uid>,

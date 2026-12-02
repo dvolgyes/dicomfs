@@ -12,6 +12,7 @@ fake = ["dep:dicomfs-testkit"]
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
+dicomfs-cache.workspace = true
 dicomfs-core.workspace = true
 dicomfs-testkit = { workspace = true, optional = true }
 dicomfs-vfs.workspace = true

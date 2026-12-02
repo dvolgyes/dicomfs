@@ -107,6 +107,17 @@ mod tests {
         assert_eq!(b.calls(Op::Patients), 2);
     }
 
+    #[test]
+    fn removal_updates_the_counts() {
+        let mut a = Archive::standard();
+        let k = a.keys()[0].clone();
+        let before = a.studies()[0].instance_count.expect("count");
+        assert!(a.remove(&k));
+        assert!(!a.remove(&k));
+        assert_eq!(a.content(&k), None);
+        assert_eq!(a.studies()[0].instance_count, Some(before - 1));
+    }
+
     #[tokio::test]
     async fn updates_change_later_answers() {
         let b = FakeBackend::new(Archive::default());

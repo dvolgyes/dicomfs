@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-use dicomfs_core::Backend;
+use dicomfs_cache::{CachedBackend, Policy};
+use dicomfs_core::{Backend, Clock};
 use dicomfs_vfs::{Options, Tree};
 use fuser::{Config, MountOption, Session, SessionUnmounter};
 use tokio::{runtime::Handle, sync::oneshot};
@@ -23,6 +24,9 @@ pub struct Settings {
     pub kernel_ttl: Duration,
     /// Most inode numbers kept for nodes the kernel holds no reference to.
     pub max_idle: usize,
+    pub cache: Policy,
+    /// Clock of the cache validity periods.
+    pub clock: Arc<dyn Clock>,
 }
 
 /// A mounted filesystem. Dropping it unmounts.
@@ -33,7 +37,8 @@ pub struct Mount {
     ended: Option<oneshot::Receiver<()>>,
 }
 
-/// Mounts the tree over `backend` read-only at `at`. Backend calls run on `rt`.
+/// Mounts the tree over `backend` read-only at `at`, with a memory cache between them.
+/// Backend calls run on `rt`.
 ///
 /// Fails when the kernel does not support parallel directory operations, because without them
 /// one slow lookup blocks every other lookup in its directory.
@@ -55,7 +60,8 @@ pub fn mount(
         max_idle: settings.max_idle,
         mounted: settings.tree.mounted,
     };
-    let fs = Fs::new(Tree::new(backend, settings.tree), setup);
+    let cached = Arc::new(CachedBackend::new(backend, settings.cache, settings.clock));
+    let fs = Fs::new(Tree::new(cached, settings.tree), setup);
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::RO,

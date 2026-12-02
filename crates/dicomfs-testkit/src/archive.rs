@@ -65,6 +65,25 @@ impl Archive {
         Ok(key)
     }
 
+    /// Deletes an instance, and its series and study when they become empty. Returns whether
+    /// the instance existed.
+    pub fn remove(&mut self, key: &InstanceKey) -> bool {
+        let Some(s) = self.studies.get_mut(&key.study) else {
+            return false;
+        };
+        let Some(se) = s.series.get_mut(&key.series) else {
+            return false;
+        };
+        let found = se.instances.remove(&key.instance).is_some();
+        if se.instances.is_empty() {
+            s.series.remove(&key.series);
+        }
+        if s.series.is_empty() {
+            self.studies.remove(&key.study);
+        }
+        found
+    }
+
     /// Study records, ordered by UID.
     pub fn studies(&self) -> Vec<Study> {
         self.studies.values().map(StudyNode::record).collect()

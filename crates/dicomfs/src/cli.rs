@@ -3,6 +3,7 @@
 use std::{ops::RangeInclusive, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand};
+use dicomfs::Policy;
 use jiff::{SignedDuration, tz::TimeZone};
 
 #[derive(Debug, Parser)]
@@ -37,10 +38,65 @@ pub(crate) struct MountArgs {
     /// Most inode numbers kept for nodes the kernel holds no reference to.
     #[arg(long, default_value_t = 100_000)]
     pub(crate) max_idle_inodes: usize,
+    #[command(flatten)]
+    pub(crate) cache: CacheArgs,
     /// Serves the built-in synthetic test archive.
     #[cfg(feature = "fake")]
     #[arg(long)]
     pub(crate) fake: bool,
+}
+
+/// Memory cache. Validity periods run from the completion of the server answer.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Cache")]
+pub(crate) struct CacheArgs {
+    /// Validity of listings not scoped to one patient, study or series.
+    #[arg(long, default_value = "2m", value_parser = duration)]
+    global_ttl: Duration,
+    /// Validity of scoped listings while their scope is active.
+    #[arg(long, default_value = "1m", value_parser = duration)]
+    active_ttl: Duration,
+    /// Time without a change after which a scope is quiet.
+    #[arg(long, default_value = "1h", value_parser = duration)]
+    quiet_window: Duration,
+    /// Validity of scoped listings while their scope is quiet.
+    #[arg(long, default_value = "1h", value_parser = duration)]
+    quiet_ttl: Duration,
+    /// Most bytes kept in memory, such as 512MiB.
+    #[arg(long, default_value = "512MiB", value_parser = bytes)]
+    memory_max: u64,
+    /// Largest single answer kept in memory; larger ones pass through.
+    #[arg(long, default_value = "64MiB", value_parser = bytes)]
+    memory_max_item: u64,
+}
+
+impl CacheArgs {
+    pub(crate) fn policy(&self) -> Policy {
+        Policy {
+            global_ttl: self.global_ttl,
+            active_ttl: self.active_ttl,
+            quiet_window: self.quiet_window,
+            quiet_ttl: self.quiet_ttl,
+            memory_max: self.memory_max,
+            memory_max_item: self.memory_max_item,
+        }
+    }
+}
+
+fn bytes(s: &str) -> Result<u64, String> {
+    let err = || format!("expected a byte count with an optional KiB, MiB, GiB or TiB: {s}");
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(digits);
+    let n: u64 = n.parse().map_err(|_| err())?;
+    let shift = match unit {
+        "" | "B" => 0,
+        "KiB" => 10,
+        "MiB" => 20,
+        "GiB" => 30,
+        "TiB" => 40,
+        _ => return Err(err()),
+    };
+    n.checked_mul(1 << shift).ok_or_else(err)
 }
 
 fn years(s: &str) -> Result<RangeInclusive<i16>, String> {
@@ -81,6 +137,54 @@ mod tests {
         assert_eq!(duration("1h 30m"), Ok(Duration::from_mins(90)));
         assert!(duration("-5s").is_err());
         assert!(duration("60").is_err());
+    }
+
+    #[test]
+    fn sizes_use_binary_units() {
+        assert_eq!(bytes("1000"), Ok(1000));
+        assert_eq!(bytes("7B"), Ok(7));
+        assert_eq!(bytes("64MiB"), Ok(64 << 20));
+        assert_eq!(bytes("2TiB"), Ok(2 << 40));
+        assert!(bytes("64MB").is_err());
+        assert!(bytes("MiB").is_err());
+        assert!(bytes("-1").is_err());
+        assert!(bytes("20000000TiB").is_err());
+    }
+
+    #[test]
+    fn cache_defaults_are_the_policy_defaults() {
+        let cli = Cli::try_parse_from(["dicomfs", "mount", "/mnt"]).expect("parses");
+        let Command::Mount(args) = cli.command;
+        assert_eq!(args.cache.policy(), Policy::default());
+    }
+
+    #[test]
+    fn cache_flags_set_the_policy() {
+        let cli = Cli::try_parse_from([
+            "dicomfs",
+            "mount",
+            "/mnt",
+            "--global-ttl=5s",
+            "--active-ttl=6s",
+            "--quiet-window=7s",
+            "--quiet-ttl=8s",
+            "--memory-max=9KiB",
+            "--memory-max-item=10",
+        ])
+        .expect("parses");
+        let Command::Mount(args) = cli.command;
+        let secs = Duration::from_secs;
+        assert_eq!(
+            args.cache.policy(),
+            Policy {
+                global_ttl: secs(5),
+                active_ttl: secs(6),
+                quiet_window: secs(7),
+                quiet_ttl: secs(8),
+                memory_max: 9 << 10,
+                memory_max_item: 10,
+            }
+        );
     }
 
     #[test]

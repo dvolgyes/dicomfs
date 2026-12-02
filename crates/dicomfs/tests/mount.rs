@@ -14,9 +14,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs::{Mount, Settings};
+use dicomfs::{Mount, Policy, Settings};
 use dicomfs_core::{BackendError, InstanceKey};
-use dicomfs_testkit::{Archive, FakeBackend, Op, fixture};
+use dicomfs_testkit::{Archive, FakeBackend, FakeClock, Op, fixture};
 use dicomfs_vfs::{Options, TRUNCATED};
 use jiff::tz::TimeZone;
 use nix::errno::Errno;
@@ -26,12 +26,29 @@ use tempfile::TempDir;
 struct Mounted {
     mount: Option<Mount>,
     backend: Arc<FakeBackend>,
+    clock: Arc<FakeClock>,
     _rt: tokio::runtime::Runtime,
     dir: TempDir,
 }
 
-#[allow(clippy::print_stderr)]
+/// Mounts with listings that expire at once, so that the backend sees every listing request
+/// of the filesystem.
 fn mounted(limit: usize) -> Option<Mounted> {
+    let zero = Duration::ZERO;
+    let cache = Policy {
+        global_ttl: zero,
+        active_ttl: zero,
+        quiet_ttl: zero,
+        ..Policy::default()
+    };
+    mounted_with(limit, cache)
+}
+
+/// Longer than the kernel TTL of the test mounts, so that the next request reaches the cache.
+const KERNEL_EXPIRY: Duration = Duration::from_millis(1200);
+
+#[allow(clippy::print_stderr)]
+fn mounted_with(limit: usize, cache: Policy) -> Option<Mounted> {
     if !Path::new("/dev/fuse").exists() {
         eprintln!("SKIPPED: /dev/fuse is missing");
         return None;
@@ -41,6 +58,7 @@ fn mounted(limit: usize) -> Option<Mounted> {
         .build()
         .expect("runtime");
     let backend = Arc::new(FakeBackend::new(Archive::standard()));
+    let clock = Arc::new(FakeClock::default());
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point");
     let settings = Settings {
         tree: Options {
@@ -51,12 +69,15 @@ fn mounted(limit: usize) -> Option<Mounted> {
         },
         kernel_ttl: Duration::from_secs(1),
         max_idle: 1000,
+        cache,
+        clock: clock.clone(),
     };
     let mount =
         dicomfs::mount(backend.clone(), dir.path(), settings, rt.handle().clone()).expect("mount");
     Some(Mounted {
         mount: Some(mount),
         backend,
+        clock,
         _rt: rt,
         dir,
     })
@@ -262,7 +283,7 @@ fn remembered_attributes_expire_with_the_kernel_ttl() {
     let before = m.backend.calls(Op::Instances);
     fs::metadata(&file).expect("stat");
     assert_eq!(m.backend.calls(Op::Instances), before);
-    thread::sleep(Duration::from_millis(1200));
+    thread::sleep(KERNEL_EXPIRY);
     fs::metadata(&file).expect("stat");
     assert_eq!(m.backend.calls(Op::Instances), before + 1);
 }
@@ -360,4 +381,73 @@ fn unmount_leaves_an_empty_directory() {
     fs::read(m.file(&first_key())).expect("read");
     m.mount.take().expect("mounted").unmount().expect("unmount");
     assert_eq!(names(m.dir.path()), Vec::<String>::new());
+}
+
+/// Lists and stats the tree below `dir`, as `ls -lR` does.
+fn walk(dir: &Path) {
+    for e in fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if fs::symlink_metadata(&p).expect("stat").is_dir() {
+            walk(&p);
+        }
+    }
+}
+
+/// An instance whose series has another instance, so that deleting it keeps the series.
+fn shared_key() -> InstanceKey {
+    let a = Archive::standard();
+    a.keys()
+        .into_iter()
+        .find(|k| a.instances(&k.study, &k.series).len() >= 2)
+        .expect("the fixture has a series of two instances")
+}
+
+#[test]
+fn a_repeated_tree_walk_is_answered_from_the_cache() {
+    let Some(m) = mounted_with(100, Policy::default()) else {
+        return;
+    };
+    let studies = m.path("studies");
+    walk(&studies);
+    let first = calls(&m.backend);
+    thread::sleep(KERNEL_EXPIRY);
+    walk(&studies);
+    assert_eq!(calls(&m.backend), first);
+    m.clock.advance(Duration::from_mins(2));
+    thread::sleep(KERNEL_EXPIRY);
+    walk(&studies);
+    assert!(calls(&m.backend) > first);
+}
+
+#[test]
+fn a_deletion_shows_once_the_active_ttl_has_passed() {
+    let Some(m) = mounted_with(100, Policy::default()) else {
+        return;
+    };
+    let key = shared_key();
+    let dir = m.file(&key).parent().expect("series").to_owned();
+    let before = names(&dir);
+    m.backend.update(|a| assert!(a.remove(&key)));
+    thread::sleep(KERNEL_EXPIRY);
+    assert_eq!(names(&dir), before);
+    m.clock.advance(Duration::from_mins(1));
+    thread::sleep(KERNEL_EXPIRY);
+    assert_eq!(names(&dir).len() + 1, before.len());
+}
+
+#[test]
+fn a_quiet_series_keeps_its_listing_past_the_active_ttl() {
+    let Some(m) = mounted_with(100, Policy::default()) else {
+        return;
+    };
+    let dir = m.file(&shared_key()).parent().expect("series").to_owned();
+    names(&dir);
+    m.clock.advance(Duration::from_hours(1));
+    thread::sleep(KERNEL_EXPIRY);
+    names(&dir);
+    let before = m.backend.calls(Op::Instances);
+    m.clock.advance(Duration::from_mins(30));
+    thread::sleep(KERNEL_EXPIRY);
+    names(&dir);
+    assert_eq!(m.backend.calls(Op::Instances), before);
 }

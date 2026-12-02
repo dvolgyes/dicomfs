@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+dicomfs-cache = { path = "crates/dicomfs-cache" }
 dicomfs-core = { path = "crates/dicomfs-core" }
 dicomfs-testkit = { path = "crates/dicomfs-testkit" }
 dicomfs-vfs = { path = "crates/dicomfs-vfs" }

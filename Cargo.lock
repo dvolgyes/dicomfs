@@ -386,6 +386,7 @@ name = "dicomfs"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dicomfs-cache",
  "dicomfs-core",
  "dicomfs-testkit",
  "dicomfs-vfs",
@@ -401,6 +402,15 @@ dependencies = [
 [[package]]
 name = "dicomfs-cache"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dicom-core",
+ "dicom-dictionary-std",
+ "dicom-object",
+ "dicomfs-core",
+ "dicomfs-testkit",
+ "tokio",
+]
 
 [[package]]
 name = "dicomfs-core"

@@ -6,7 +6,7 @@ use std::{error::Error, process::ExitCode, sync::Arc, time::SystemTime};
 
 use clap::Parser;
 use dicomfs::Settings;
-use dicomfs_core::Backend;
+use dicomfs_core::{Backend, SystemClock};
 use dicomfs_vfs::Options;
 use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::signal::unix::{SignalKind, signal};
@@ -45,6 +45,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         },
         kernel_ttl: args.kernel_ttl,
         max_idle: args.max_idle_inodes,
+        cache: args.cache.policy(),
+        clock: Arc::new(SystemClock),
     };
     let rt = tokio::runtime::Runtime::new()?;
     let mut mount = dicomfs::mount(backend, &args.mountpoint, settings, rt.handle().clone())?;

@@ -3,14 +3,14 @@ use jiff::civil::Date;
 use crate::{PatientKey, Uid};
 
 /// Query for the patient listing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PatientQuery {
     /// Maximum number of studies that the backend examines or patients it returns.
     pub limit: usize,
 }
 
 /// Query for a study listing. All present conditions must match.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StudyQuery {
     pub uid: Option<Uid>,
     pub patient: Option<PatientKey>,
