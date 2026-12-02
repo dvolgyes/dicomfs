@@ -303,14 +303,18 @@ fn image(o: &mut InMemDicomObject, seed: u32) {
     ));
 }
 
-/// Bytes of one frame of [`noise`].
-pub const FRAME_BYTES: usize = 512 * 512 * 2;
+/// Rows of the image of [`noise`].
+const NOISE_ROWS: u16 = 256;
 
-/// A multi-frame secondary capture instance of `frames` frames of 512 × 512 16-bit noise.
+/// A secondary capture instance of 16-bit noise in 256 rows, with about `bytes` bytes of pixel
+/// data and at least one column.
 ///
 /// Its UIDs are study `prefix`, series `prefix.1` and instance `prefix.1.n`. The noise does not
 /// compress, so transfer measurements do not depend on compression.
-pub fn noise(prefix: &str, n: u32, frames: u32) -> Vec<u8> {
+pub fn noise(prefix: &str, n: u32, bytes: usize) -> Vec<u8> {
+    let rows = usize::from(NOISE_ROWS);
+    let columns = (bytes / (2 * rows)).max(1);
+    let len = 2 * rows * columns;
     let series = format!("{prefix}.1");
     let mut o = InMemDicomObject::new_empty();
     let mut put = |tag: Tag, vr: VR, v: PrimitiveValue| o.put(DataElement::new(tag, vr, v));
@@ -339,14 +343,17 @@ pub fn noise(prefix: &str, n: u32, frames: u32) -> Vec<u8> {
         VR::CS,
         text("MONOCHROME2"),
     );
-    put(tags::NUMBER_OF_FRAMES, VR::IS, text(&frames.to_string()));
-    put(tags::ROWS, VR::US, us(512));
-    put(tags::COLUMNS, VR::US, us(512));
+    put(tags::NUMBER_OF_FRAMES, VR::IS, text("1"));
+    put(tags::ROWS, VR::US, us(NOISE_ROWS));
+    put(
+        tags::COLUMNS,
+        VR::US,
+        us(u16::try_from(columns).expect("at most 65535 columns")),
+    );
     put(tags::BITS_ALLOCATED, VR::US, us(16));
     put(tags::BITS_STORED, VR::US, us(16));
     put(tags::HIGH_BIT, VR::US, us(15));
     put(tags::PIXEL_REPRESENTATION, VR::US, us(0));
-    let len = FRAME_BYTES * usize::try_from(frames).expect("frame count fits in memory");
     let mut state = u64::from(n) | 0x9E37_79B9_7F4A_7C15;
     let pixels: Vec<u8> = (0..len)
         .map(|_| {

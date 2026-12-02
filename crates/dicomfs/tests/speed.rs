@@ -3,8 +3,8 @@
 //!
 //! Need Docker, `/dev/fuse` and a release build; run in the `speed` profile. The tests check
 //! that every transfer is complete and correct, and print the speeds to stderr; they do not
-//! fail on a slow result. `DICOMFS_SPEED_FILES`, `DICOMFS_SPEED_LARGE_MIB` and
-//! `DICOMFS_SPEED_TRIALS` change the load.
+//! fail on a slow result. The file sizes spread evenly on a log scale from 100 KiB to 2 MiB.
+//! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load.
 
 #![allow(clippy::missing_panics_doc, clippy::print_stderr)]
 
@@ -24,21 +24,18 @@ use std::{
 use common::{dicomweb, dimse, settings};
 use dicomfs::{Settings, Uploading};
 use dicomfs_core::{Backend, InstanceKey, Upload, identify};
-use dicomfs_testkit::{
-    contract::same_data_set,
-    fixture::{self, FRAME_BYTES},
-    orthanc::Orthanc,
-};
-use tokio::runtime::Runtime;
+use dicomfs_testkit::{contract::same_data_set, fixture, orthanc::Orthanc};
+use tokio::{runtime::Runtime, task::JoinSet};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const WRITERS: usize = 4;
+const SMALLEST: f64 = 100.0 * 1024.0;
+const LARGEST: f64 = 2.0 * MIB;
 
 /// Size of one measurement.
 #[derive(Debug, Clone, Copy)]
 struct Load {
     files: u32,
-    large_frames: u32,
     trials: u32,
 }
 
@@ -50,18 +47,31 @@ impl Load {
                     .unwrap_or_else(|_| panic!("{name} must be a positive integer"))
             })
         };
-        let per_mib = u32::try_from((1 << 20) / FRAME_BYTES).expect("frames in one MiB");
         let load = Self {
             files: get("DICOMFS_SPEED_FILES", 100),
-            large_frames: get("DICOMFS_SPEED_LARGE_MIB", 128) * per_mib,
             trials: get("DICOMFS_SPEED_TRIALS", 3),
         };
         assert!(
-            load.files > 0 && load.large_frames > 0 && load.trials > 0,
+            load.files > 0 && load.trials > 0,
             "the load must not be empty"
         );
         load
     }
+}
+
+/// Pixel data size of file `i` of `count`, on a log scale from [`SMALLEST`] to [`LARGEST`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the result is a positive size of at most 2 MiB"
+)]
+fn size(i: u32, count: u32) -> usize {
+    let at = if count < 2 {
+        0.0
+    } else {
+        f64::from(i) / f64::from(count - 1)
+    };
+    (SMALLEST * (LARGEST / SMALLEST).powf(at)) as usize
 }
 
 /// Instances of one transfer, with their source files.
@@ -69,22 +79,22 @@ impl Load {
 struct Set {
     study: String,
     series: String,
-    files: Vec<(InstanceKey, PathBuf, Vec<u8>)>,
+    files: Vec<(InstanceKey, PathBuf, Arc<[u8]>)>,
 }
 
 impl Set {
-    fn new(dir: &Path, prefix: String, count: u32, frames: u32) -> Self {
+    fn new(dir: &Path, prefix: String, count: u32) -> Self {
         let src = dir.join(prefix.replace('.', "_"));
         fs::create_dir(&src).expect("source directory");
-        let files = (1..=count)
-            .map(|n| {
-                let f = fixture::noise(&prefix, n, frames);
+        let files = (0..count)
+            .map(|i| {
+                let f = fixture::noise(&prefix, i + 1, size(i, count));
                 let key = identify(Cursor::new(&f), u64::MAX)
                     .expect("a valid fixture")
                     .key;
-                let p = src.join(format!("{n}.dcm"));
+                let p = src.join(format!("{}.dcm", i + 1));
                 fs::write(&p, &f).expect("source file");
-                (key, p, f)
+                (key, p, f.into())
             })
             .collect();
         Self {
@@ -102,12 +112,20 @@ impl Set {
         u32::try_from(self.files.len()).expect("file count")
     }
 
-    fn sources(&self) -> Vec<&Path> {
-        self.files.iter().map(|(_, p, _)| p.as_path()).collect()
+    fn sources(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|(_, p, _)| p.clone()).collect()
     }
 
     fn series_dir(&self, mount: &Path) -> PathBuf {
         mount.join(format!("studies/{}/{}", self.study, self.series))
+    }
+
+    fn mounted(&self, mount: &Path) -> Vec<PathBuf> {
+        let dir = self.series_dir(mount);
+        self.files
+            .iter()
+            .map(|(k, _, _)| dir.join(format!("{}.dcm", k.instance)))
+            .collect()
     }
 
     /// Asserts that `dir` holds exactly the instances of the set.
@@ -128,9 +146,9 @@ impl Set {
             let read = fs::read(dir.join(format!("{}.dcm", k.instance))).expect("read");
             assert!(same(&read, f), "{} differs", k.instance);
         }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod");
     }
 }
-
 /// Times of one kind of transfer over all trials.
 #[derive(Debug)]
 struct Row {
@@ -182,7 +200,7 @@ impl Report {
     }
 }
 
-fn cp(from: &[&Path], to: &Path) -> Command {
+fn cp(from: &[PathBuf], to: &Path) -> Command {
     let mut c = Command::new("cp");
     c.arg("-r").args(from).arg(to);
     c
@@ -196,10 +214,9 @@ fn timed(c: &mut Command) -> Duration {
     took
 }
 
-/// Copies the sources of `set` with `writers` parallel `cp` processes into `to`.
-fn copied(set: &Set, writers: usize, to: &Path) -> Duration {
+/// Copies `sources` with `writers` parallel `cp` processes into the new directory `to`.
+fn copied(sources: &[PathBuf], writers: usize, to: &Path) -> Duration {
     fs::create_dir(to).expect("target directory");
-    let sources = set.sources();
     let chunk = sources.len().div_ceil(writers);
     let start = Instant::now();
     let children: Vec<_> = sources
@@ -244,79 +261,82 @@ impl<B: Backend + Upload + 'static> Bench<B> {
     }
 
     fn trial(&mut self, work: &Path, t: u32) {
-        let set = |n: u32, count: u32, frames: u32| {
-            Set::new(work, format!("2.25.3000.{t}.{n}"), count, frames)
-        };
-        let (files, frames) = (self.load.files, self.load.large_frames);
-        let serial = set(1, files, 1);
-        let parallel = set(2, files, 1);
-        let large = set(3, 1, frames);
-        let direct = set(4, files, 1);
-        let direct_large = set(5, 1, frames);
+        let set = |n: u32| Set::new(work, format!("2.25.3000.{t}.{n}"), self.load.files);
+        let (serial, parallel, direct, direct_parallel) = (set(1), set(2), set(3), set(4));
 
         let at = work.join("mnt");
         fs::create_dir(&at).expect("mount point");
         let m = self.mount(&at);
         let up = at.join("upload");
-        let r = &mut self.report;
-        r.add(
-            "upload, mount, cp",
-            &serial,
-            copied(&serial, 1, &up.join("serial")),
-        );
-        r.add(
-            "upload, mount, 4 × cp",
-            &parallel,
-            copied(&parallel, WRITERS, &up.join("parallel")),
-        );
-        r.add(
-            "upload, mount, cp, large",
-            &large,
-            copied(&large, 1, &up.join("large")),
-        );
-        self.store(&direct, "upload, backend");
-        self.store(&direct_large, "upload, backend, large");
+        let took = copied(&serial.sources(), 1, &up.join("serial"));
+        self.report.add("upload, mount, cp", &serial, took);
+        let took = copied(&parallel.sources(), WRITERS, &up.join("parallel"));
+        self.report.add("upload, mount, 4 × cp", &parallel, took);
+        self.store(&direct, 1, "upload, backend");
+        self.store(&direct_parallel, WRITERS, "upload, backend, 4 tasks");
         m.unmount().expect("unmount");
 
         let m = self.mount(&at);
-        for (s, what) in [(&serial, ""), (&large, ", large")] {
-            for again in ["", " again"] {
-                let to = work.join(format!("{}{again}", s.study));
-                let took = timed(&mut cp(&[&s.series_dir(&at)], &to));
-                self.report
-                    .add(format!("download, mount, cp{again}{what}"), s, took);
-                s.check(&to, self.same);
-                fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).expect("chmod");
-            }
+        for again in ["", " again"] {
+            let to = work.join(format!("serial{again}"));
+            let took = timed(&mut cp(&[serial.series_dir(&at)], &to));
+            self.report
+                .add(format!("download, mount, cp -r{again}"), &serial, took);
+            serial.check(&to, self.same);
         }
+        let to = work.join("parallel");
+        let took = copied(&parallel.mounted(&at), WRITERS, &to);
+        self.report.add("download, mount, 4 × cp", &parallel, took);
+        parallel.check(&to, self.same);
         m.unmount().expect("unmount");
-        self.fetch(&direct, "download, backend");
-        self.fetch(&direct_large, "download, backend, large");
+        self.fetch(&direct, 1, "download, backend");
+        self.fetch(&direct_parallel, WRITERS, "download, backend, 4 tasks");
     }
 
-    fn store(&mut self, s: &Set, what: &str) {
+    /// Stores the files of `s` through the backend alone, in `tasks` parallel tasks.
+    fn store(&mut self, s: &Set, tasks: usize, what: &str) {
+        let chunk = s.files.len().div_ceil(tasks);
         let start = Instant::now();
-        for (_, _, f) in &s.files {
-            let item = identify(Cursor::new(f), u64::MAX).expect("a valid fixture");
-            let mut src: &[u8] = f;
-            self.rt
-                .block_on(self.b.store(&mut src, &item))
-                .expect("store");
-        }
+        self.rt.block_on(async {
+            let mut all = JoinSet::new();
+            for c in s.files.chunks(chunk) {
+                let (b, files) = (self.b.clone(), c.to_vec());
+                all.spawn(async move {
+                    for (_, _, f) in files {
+                        let item = identify(Cursor::new(&f), u64::MAX).expect("a valid fixture");
+                        let mut src: &[u8] = &f;
+                        b.store(&mut src, &item).await.expect("store");
+                    }
+                });
+            }
+            all.join_all().await;
+        });
         self.report.add(what, s, start.elapsed());
     }
 
-    fn fetch(&mut self, s: &Set, what: &str) {
-        let mut read = Vec::new();
+    /// Fetches the files of `s` through the backend alone, in `tasks` parallel tasks.
+    fn fetch(&mut self, s: &Set, tasks: usize, what: &str) {
+        let chunk = s.files.len().div_ceil(tasks);
         let start = Instant::now();
-        for (k, _, _) in &s.files {
-            let mut out = Vec::new();
-            self.rt.block_on(self.b.fetch(k, &mut out)).expect("fetch");
-            read.push(out);
-        }
+        let read = self.rt.block_on(async {
+            let mut all = JoinSet::new();
+            for c in s.files.chunks(chunk) {
+                let (b, files) = (self.b.clone(), c.to_vec());
+                all.spawn(async move {
+                    let mut read = Vec::new();
+                    for (k, _, f) in files {
+                        let mut out = Vec::new();
+                        b.fetch(&k, &mut out).await.expect("fetch");
+                        read.push((k, out, f));
+                    }
+                    read
+                });
+            }
+            all.join_all().await
+        });
         self.report.add(what, s, start.elapsed());
-        for ((k, _, f), r) in s.files.iter().zip(&read) {
-            assert!((self.same)(r, f), "{} differs", k.instance);
+        for (k, r, f) in read.into_iter().flatten() {
+            assert!((self.same)(&r, &f), "{} differs", k.instance);
         }
     }
 }
@@ -361,11 +381,8 @@ fn measure<B: Backend + Upload + 'static>(
     eprintln!(
         "{}",
         Report(rows).render(&format!(
-            "{name}: {} files of {} KiB and 1 file of {} MiB, {} trials",
-            load.files,
-            FRAME_BYTES >> 10,
-            (u64::from(load.large_frames) * FRAME_BYTES as u64) >> 20,
-            load.trials
+            "{name}: {} files of 100 KiB to 2 MiB, {} trials",
+            load.files, load.trials
         ))
     );
 }
