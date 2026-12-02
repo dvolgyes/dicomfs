@@ -16,7 +16,17 @@ pub(crate) const STUDY_ROOT: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 
 /// Implementation Class UID of dicomfs, written into the file meta group.
 const IMPLEMENTATION: &str = "2.25.119122311356980066629143948407786147333";
-const VERSION: &str = concat!("DICOMFS_", env!("CARGO_PKG_VERSION"));
+const VERSION: &str = shorten(concat!("DICOMFS_", env!("CARGO_PKG_VERSION")));
+
+/// `name` cut to 16 bytes, the limit of the VR SH of the Implementation Version Name. A
+/// pre-release version, such as 0.2.0-rc.1, makes the name longer.
+const fn shorten(name: &str) -> &str {
+    if name.len() <= 16 {
+        name
+    } else {
+        name.split_at(16).0
+    }
+}
 
 /// Transfer syntaxes proposed for the storage sub-operation, one presentation context each,
 /// so that the server can send the instance as it is stored.
@@ -227,5 +237,11 @@ mod tests {
         assert_eq!(f.meta().transfer_syntax(), uids::EXPLICIT_VR_LITTLE_ENDIAN);
         assert_eq!(f.meta().media_storage_sop_instance_uid(), "1.2.3.44");
         assert!(VERSION.len() <= 16, "{VERSION}");
+    }
+
+    #[test]
+    fn a_long_version_name_is_cut_to_16_bytes() {
+        assert_eq!(shorten("DICOMFS_0.2.0-rc.1"), "DICOMFS_0.2.0-rc");
+        assert_eq!(shorten("DICOMFS_0.1.0"), "DICOMFS_0.1.0");
     }
 }
