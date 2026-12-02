@@ -4,8 +4,11 @@ use std::{
 };
 
 use dicomfs_core::{PatientKey, Uid};
-use dicomfs_testkit::{Archive, FakeBackend, fixture};
-use dicomfs_vfs::{Anchor, Content, Entry, Kind, Node, Options, TRUNCATED, Tree, naming};
+use dicomfs_testkit::{Archive, FakeBackend, Op, fixture};
+use dicomfs_vfs::{
+    Anchor, Content, Entry, Kind, Node, Options, TRUNCATED, Tree, naming,
+    yaml::{Bulk, Yaml},
+};
 use jiff::{
     Timestamp,
     tz::{Offset, TimeZone},
@@ -16,14 +19,27 @@ fn mounted() -> SystemTime {
 }
 
 fn tree_with(limit: usize, tz: TimeZone) -> (Arc<FakeBackend>, Tree) {
+    tree_full(limit, tz, None)
+}
+
+fn tree_full(limit: usize, tz: TimeZone, yaml: Option<Yaml>) -> (Arc<FakeBackend>, Tree) {
     let fake = Arc::new(FakeBackend::new(Archive::standard()));
     let opts = Options {
         limit,
         years: 2023..=2024,
         tz,
         mounted: mounted(),
+        yaml,
     };
     (fake.clone(), Tree::new(fake, opts))
+}
+
+fn tree_yaml() -> (Arc<FakeBackend>, Tree) {
+    let yaml = Yaml {
+        bulk: Bulk::Summary,
+        inline: 0,
+    };
+    tree_full(100, TimeZone::UTC, Some(yaml))
 }
 
 fn tree() -> (Arc<FakeBackend>, Tree) {
@@ -314,26 +330,30 @@ async fn default_zone_applies_only_without_an_offset() {
 
 #[tokio::test]
 async fn every_entry_resolves_to_itself() {
-    let (_, t) = tree();
-    let mut pending = vec![Node::Root];
-    let mut seen = 0;
-    while let Some(dir) = pending.pop() {
-        for e in t.children(&dir).await.expect("backend") {
-            assert_eq!(e.node.parent(), Some(dir.clone()), "{}", e.name);
-            assert_eq!(
-                t.lookup(&dir, &e.name).await.expect("backend"),
-                Some(e.clone())
-            );
-            assert_eq!(t.attr(&e.node).await.expect("backend"), Some(e.attr));
-            assert_eq!(e.node.content().is_some(), e.attr.kind == Kind::File);
-            if e.attr.kind == Kind::Dir {
-                pending.push(e.node);
+    for (yaml, (_, t)) in [(false, tree()), (true, tree_yaml())] {
+        let mut pending = vec![Node::Root];
+        let (mut seen, mut described) = (0, 0);
+        while let Some(dir) = pending.pop() {
+            for e in t.children(&dir).await.expect("backend") {
+                assert_eq!(e.node.parent(), Some(dir.clone()), "{}", e.name);
+                assert_eq!(
+                    t.lookup(&dir, &e.name).await.expect("backend"),
+                    Some(e.clone())
+                );
+                assert_eq!(t.attr(&e.node).await.expect("backend"), Some(e.attr));
+                assert_eq!(e.node.content().is_some(), e.attr.kind == Kind::File);
+                if e.attr.kind == Kind::Dir {
+                    pending.push(e.node);
+                } else if matches!(e.node, Node::Yaml(_)) {
+                    described += 1;
+                }
+                seen += 1;
             }
-            seen += 1;
         }
+        let instances = 9;
+        assert!(seen > 3 * instances, "walked only {seen} entries");
+        assert_eq!(described > 0, yaml, "{described} YAML files");
     }
-    let instances = 9;
-    assert!(seen > 3 * instances, "walked only {seen} entries");
 }
 
 #[tokio::test]
@@ -367,4 +387,109 @@ async fn unknown_and_vanished_nodes_are_absent() {
     assert_eq!(t.attr(&file).await.expect("backend"), None);
     assert_eq!(t.children(&study).await.expect("backend"), []);
     assert_eq!(t.children(&Node::Patients).await.expect("backend"), []);
+}
+
+async fn read(t: &Tree, e: &Entry) -> String {
+    let mut out = Vec::new();
+    let c = e.node.content().expect("a file");
+    let n = t.content(&c, &mut out).await.expect("backend");
+    assert_eq!(n, out.len() as u64);
+    String::from_utf8(out).expect("UTF-8")
+}
+
+fn parse(text: &str) -> serde_norway::Value {
+    serde_norway::from_str(text).expect("YAML")
+}
+
+#[tokio::test]
+async fn yaml_files_describe_their_study_series_and_instances() {
+    let (_, t) = tree_yaml();
+    let study = resolve(&t, &["studies", "2.25.1000.1"]).await;
+    let entries = t.children(&study.node).await.expect("backend");
+    assert_eq!(
+        names(&entries),
+        ["2.25.1000.1.1", "2.25.1000.1.2", "study.yaml"]
+    );
+    let doc = parse(&read(&t, &entries[2]).await);
+    assert_eq!(doc["StudyInstanceUID"], "2.25.1000.1");
+    assert_eq!(doc["StudyDescription"], "CHEST CT");
+    assert_eq!(doc["series"][1]["Modality"], "SR");
+    assert_eq!(entries[2].attr.time, study.attr.time);
+
+    let series = resolve(&t, &["studies", "2.25.1000.1", "2.25.1000.1.1"]).await;
+    let files = t.children(&series.node).await.expect("backend");
+    let mut expected: Vec<String> = (1..=3)
+        .flat_map(|i| ["dcm", "yaml"].map(|x| format!("2.25.1000.1.1.{i}.{x}")))
+        .collect();
+    expected.push("series.yaml".into());
+    assert_eq!(names(&files), expected);
+    let doc = parse(&read(&t, &files[6]).await);
+    assert_eq!(doc["SeriesInstanceUID"], "2.25.1000.1.1");
+    assert_eq!(doc["instances"][2]["SOPInstanceUID"], "2.25.1000.1.1.3");
+    assert_eq!(doc["instances"][2]["InstanceNumber"], 3);
+
+    let (dcm, yaml) = (&files[2], &files[3]);
+    assert_eq!(yaml.attr.time, dcm.attr.time);
+    let text = read(&t, yaml).await;
+    assert!(text.starts_with("# dicomfs yaml v1 (lossy). SOPInstanceUID: 2.25.1000.1.1.2\n"));
+    let doc = parse(&text);
+    assert_eq!(doc["SOPInstanceUID"], "2.25.1000.1.1.2");
+    assert_eq!(doc["PatientName"], "DOE^JOHN");
+    assert_eq!(doc["PixelData"]["length"], 32);
+    assert!(doc["PixelData"].get("data").is_none(), "summary mode");
+}
+
+#[tokio::test]
+async fn descriptive_names_keep_their_stem_for_yaml() {
+    let (_, t) = tree_yaml();
+    let chest = study_name("20240301", "CHEST_CT", 1);
+    let sr = series_name("SR_NA", "2.25.1000.1.2");
+    let dir = resolve(&t, &["patients", &john(), &chest, &sr]).await;
+    let files = t.children(&dir.node).await.expect("backend");
+    assert_eq!(
+        names(&files),
+        [
+            "00000_2.25.1000.1.2.1.dcm",
+            "00000_2.25.1000.1.2.1.yaml",
+            "series.yaml"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn yaml_of_a_vanished_series_is_not_found() {
+    let (fake, t) = tree_yaml();
+    let series = resolve(&t, &["studies", "2.25.1000.1", "2.25.1000.1.2"]).await;
+    let e = t
+        .lookup(&series.node, "series.yaml")
+        .await
+        .expect("backend")
+        .expect("listed");
+    fake.update(|a| {
+        for k in a.keys() {
+            if k.series.as_str() == "2.25.1000.1.2" {
+                a.remove(&k);
+            }
+        }
+    });
+    let c = e.node.content().expect("a file");
+    let err = t.content(&c, &mut Vec::new()).await.expect_err("gone");
+    assert!(matches!(err, dicomfs_core::BackendError::NotFound), "{err}");
+}
+
+#[tokio::test]
+async fn yaml_content_is_absent_while_the_view_is_off() {
+    let (fake, t) = tree();
+    let k = Archive::standard().keys()[0].clone();
+    for c in [
+        Content::InstanceYaml(k.clone()),
+        Content::StudyYaml(k.study.clone()),
+        Content::SeriesYaml(k.study.clone(), k.series.clone()),
+    ] {
+        let err = t.content(&c, &mut Vec::new()).await.expect_err("off");
+        assert!(matches!(err, dicomfs_core::BackendError::NotFound), "{err}");
+    }
+    for op in [Op::Fetch, Op::Studies, Op::Series, Op::Instances] {
+        assert_eq!(fake.calls(op), 0, "{op:?}");
+    }
 }

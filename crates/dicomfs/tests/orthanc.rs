@@ -50,6 +50,7 @@ fn it_the_mount_serves_the_orthanc_archive() {
             years: 2023..=2024,
             tz: TimeZone::UTC,
             mounted: SystemTime::now(),
+            yaml: None,
         },
         kernel_ttl: Duration::from_secs(1),
         max_idle: 1000,

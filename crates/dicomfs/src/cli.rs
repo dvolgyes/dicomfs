@@ -8,9 +8,10 @@ use std::{
     time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use dicomfs::{DiskOptions, Policy};
 use dicomfs_dicomweb::{Config, Token};
+use dicomfs_vfs::yaml::{Bulk, Yaml};
 use jiff::{Span, SpanRelativeTo, tz::TimeZone};
 use reqwest::Url;
 
@@ -63,6 +64,8 @@ pub(crate) struct MountArgs {
     pub(crate) server: ServerArgs,
     #[command(flatten)]
     pub(crate) cache: CacheArgs,
+    #[command(flatten)]
+    pub(crate) yaml: YamlArgs,
     /// Serves the built-in synthetic test archive.
     #[cfg(feature = "fake")]
     #[arg(long, conflicts_with = "dicomweb_url")]
@@ -122,6 +125,45 @@ impl CacheArgs {
             memory_max: self.memory_max,
             memory_max_item: self.memory_max_item,
         }
+    }
+}
+
+/// YAML view of the DICOM attributes, next to the `.dcm` files.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "YAML view")]
+pub(crate) struct YamlArgs {
+    /// Shows `study.yaml`, `series.yaml` and one `.yaml` file per instance.
+    #[arg(long)]
+    yaml: bool,
+    /// How binary values such as pixel data appear in instance YAML.
+    #[arg(long, value_enum, default_value_t = BulkArg::Base64)]
+    yaml_bulk: BulkArg,
+    /// Largest binary value written as base64; a summary replaces larger ones.
+    #[arg(long, default_value = "64MiB", value_parser = bytes)]
+    yaml_max_inline: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BulkArg {
+    /// The value as base64 text.
+    Base64,
+    /// Length and SHA-256 only.
+    Summary,
+    /// Only the value representation.
+    Omit,
+}
+
+impl YamlArgs {
+    pub(crate) fn view(&self) -> Option<Yaml> {
+        let bulk = match self.yaml_bulk {
+            BulkArg::Base64 => Bulk::Base64,
+            BulkArg::Summary => Bulk::Summary,
+            BulkArg::Omit => Bulk::Omit,
+        };
+        self.yaml.then_some(Yaml {
+            bulk,
+            inline: self.yaml_max_inline,
+        })
     }
 }
 
@@ -323,6 +365,34 @@ mod tests {
             panic!("a cache clear command");
         };
         assert_eq!(disk_cache, PathBuf::from("/c"));
+    }
+
+    #[test]
+    fn yaml_flags_set_the_view() {
+        assert_eq!(mount(&[]).yaml.view(), None, "off by default");
+        assert_eq!(
+            mount(&["--yaml"]).yaml.view(),
+            Some(Yaml {
+                bulk: Bulk::Base64,
+                inline: 64 << 20,
+            })
+        );
+        let set = mount(&["--yaml", "--yaml-bulk=omit", "--yaml-max-inline=1KiB"]);
+        assert_eq!(
+            set.yaml.view(),
+            Some(Yaml {
+                bulk: Bulk::Omit,
+                inline: 1 << 10,
+            })
+        );
+        assert_eq!(
+            mount(&["--yaml", "--yaml-bulk=summary"])
+                .yaml
+                .view()
+                .map(|y| y.bulk),
+            Some(Bulk::Summary)
+        );
+        assert!(Cli::try_parse_from(["dicomfs", "mount", "/m", "--yaml-bulk=raw"]).is_err());
     }
 
     fn server(extra: &[&str]) -> ServerArgs {

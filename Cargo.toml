@@ -16,6 +16,7 @@ dicomfs-dicomweb = { path = "crates/dicomfs-dicomweb" }
 dicomfs-testkit = { path = "crates/dicomfs-testkit" }
 dicomfs-vfs = { path = "crates/dicomfs-vfs" }
 async-trait = "0.1.92"
+base64 = "0.23.1"
 clap = "4.6.10"
 dicom-core = "0.10.1"
 dicom-dictionary-std = "0.10.1"
@@ -28,6 +29,7 @@ memchr = "2.8.3"
 nix = "0.31.2"
 proptest = "1.12.0"
 serde_json = "1.0.154"
+serde_norway = "0.9.42"
 serde = { version = "1.0.229", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
 sha2 = "0.11.3"

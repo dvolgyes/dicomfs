@@ -17,7 +17,10 @@ use std::{
 use dicomfs::{DiskOptions, Mount, Policy, Settings};
 use dicomfs_core::{BackendError, InstanceKey};
 use dicomfs_testkit::{Archive, FakeBackend, FakeClock, Op, fixture};
-use dicomfs_vfs::{Options, TRUNCATED};
+use dicomfs_vfs::{
+    Options, TRUNCATED,
+    yaml::{Bulk, Yaml},
+};
 use jiff::tz::TimeZone;
 use nix::errno::Errno;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -29,6 +32,7 @@ struct Mounted {
     clock: Arc<FakeClock>,
     rt: tokio::runtime::Runtime,
     dir: TempDir,
+    yaml: Option<Yaml>,
 }
 
 /// Mounts with listings that expire at once, so that the backend sees every listing request
@@ -67,6 +71,7 @@ fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<
         clock: Arc::new(FakeClock::default()),
         rt,
         dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point"),
+        yaml: None,
     };
     m.start(limit, cache, disk);
     Some(m)
@@ -84,6 +89,7 @@ impl Mounted {
                 years: 2023..=2024,
                 tz: TimeZone::UTC,
                 mounted: SystemTime::now(),
+                yaml: self.yaml,
             },
             kernel_ttl: Duration::from_secs(1),
             max_idle: 1000,
@@ -504,4 +510,46 @@ fn a_remount_with_a_disk_cache_reads_without_the_server() {
     }
     assert_eq!(m.backend.calls(Op::Fetch), fetches);
     assert_eq!(m.backend.calls(Op::Instances), listings);
+}
+
+#[test]
+fn yaml_files_read_through_the_mount() {
+    let Some(mut m) = mounted(100) else {
+        return;
+    };
+    let k = first_key();
+    let yaml = m.file(&k).with_extension("yaml");
+    assert!(!yaml.exists(), "the YAML view is off by default");
+
+    m.yaml = Some(Yaml {
+        bulk: Bulk::Summary,
+        inline: 0,
+    });
+    m.start(100, Policy::default(), None);
+    let text = fs::read_to_string(&yaml).expect("read");
+    assert!(
+        text.starts_with(&format!(
+            "# dicomfs yaml v1 (lossy). SOPInstanceUID: {}\n",
+            k.instance
+        )),
+        "{text}"
+    );
+    assert!(text.contains("PixelData:"), "{text}");
+    assert_eq!(fs::metadata(&yaml).expect("stat").len(), text.len() as u64);
+    let series = yaml.parent().expect("series").join("series.yaml");
+    let study = series
+        .parent()
+        .and_then(Path::parent)
+        .expect("study")
+        .join("study.yaml");
+    assert!(
+        fs::read_to_string(series)
+            .expect("read")
+            .contains(k.instance.as_str())
+    );
+    assert!(
+        fs::read_to_string(study)
+            .expect("read")
+            .contains(k.series.as_str())
+    );
 }

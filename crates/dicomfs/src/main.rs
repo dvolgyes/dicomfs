@@ -50,6 +50,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 .unwrap_or(1990..=ZonedDateTime::now().year()),
             tz: args.timezone.clone().unwrap_or_else(TimeZone::system),
             mounted: SystemTime::now(),
+            yaml: args.yaml.view(),
         },
         kernel_ttl: args.kernel_ttl,
         max_idle: args.max_idle_inodes,

@@ -6,7 +6,12 @@ use dicomfs_core::{
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
-use crate::{Anchor, Attr, Content, Entry, Kind, Node, naming, time};
+use tokio::io::AsyncWriteExt;
+
+use crate::{
+    Anchor, Attr, Content, Entry, Kind, Node, naming, time,
+    yaml::{self, Yaml},
+};
 
 /// Name of the marker file in a listing that stopped at the limit.
 pub const TRUNCATED: &str = "_TRUNCATED_use_dates_or_query";
@@ -21,6 +26,8 @@ pub struct Options {
     pub tz: TimeZone,
     /// Time of the fixed directories.
     pub mounted: SystemTime,
+    /// The YAML view, if shown: `study.yaml`, `series.yaml` and one `.yaml` per instance.
+    pub yaml: Option<Yaml>,
 }
 
 /// The directory tree over a backend. It holds no state between calls.
@@ -90,7 +97,7 @@ impl Tree {
             }
             Node::Study(a, uid) => self.series(a, uid).await?,
             Node::Series(a, study, series) => self.instances(a, study, series).await?,
-            Node::Instance(..) | Node::Truncated(_) => Vec::new(),
+            Node::Instance(..) | Node::Yaml(_) | Node::Truncated(_) => Vec::new(),
         };
         out.sort_by(|x, y| x.name.cmp(&y.name));
         out.dedup_by(|x, y| x.name == y.name);
@@ -121,11 +128,42 @@ impl Tree {
     }
 
     /// Writes the content of a file node to `sink` and returns its size.
+    ///
+    /// YAML content is `NotFound`, without a server call, while the YAML view is off.
     pub async fn content(&self, c: &Content, sink: &mut Sink<'_>) -> Result<u64, BackendError> {
-        match c {
-            Content::Empty => Ok(0),
-            Content::Instance(k) => self.backend.fetch(k, sink).await,
-        }
+        let text = match c {
+            Content::Empty => return Ok(0),
+            Content::Instance(k) => return self.backend.fetch(k, sink).await,
+            Content::InstanceYaml(k) => {
+                let (uid, opts) = (k.instance.clone(), self.yaml()?);
+                let mut file = Vec::new();
+                self.backend.fetch(k, &mut file).await?;
+                tokio::task::spawn_blocking(move || yaml::instance(&file, &uid, opts))
+                    .await
+                    .map_err(|e| BackendError::Io(e.into()))?
+            }
+            Content::StudyYaml(uid) => {
+                self.yaml()?;
+                let study = self.study(uid).await?.ok_or(BackendError::NotFound)?;
+                yaml::study(&study, &self.backend.series(uid).await?)
+            }
+            Content::SeriesYaml(study, series) => {
+                self.yaml()?;
+                let all = self.backend.series(study).await?;
+                let s = all
+                    .iter()
+                    .find(|s| s.uid == *series)
+                    .ok_or(BackendError::NotFound)?;
+                yaml::series(s, &self.backend.instances(study, series).await?)
+            }
+        };
+        let text = text.map_err(|e| BackendError::Protocol(e.to_string()))?;
+        sink.write_all(text.as_bytes()).await?;
+        Ok(text.len() as u64)
+    }
+
+    fn yaml(&self) -> Result<Yaml, BackendError> {
+        self.opts.yaml.ok_or(BackendError::NotFound)
     }
 
     /// Attributes of a node, or `None` when it no longer exists.
@@ -207,10 +245,16 @@ impl Tree {
             return Ok(Vec::new());
         };
         let series = self.backend.series(uid).await?;
-        Ok(series
+        let mut out: Vec<Entry> = series
             .iter()
             .map(|s| self.series_entry(a, &study, s))
-            .collect())
+            .collect();
+        if self.opts.yaml.is_some() {
+            let node = Node::Study(a.clone(), uid.clone());
+            let time = system(self.study_time(&study));
+            out.push(yaml_entry("study.yaml".into(), node, time));
+        }
+        Ok(out)
     }
 
     async fn instances(
@@ -228,10 +272,23 @@ impl Tree {
         };
         let parent = self.series_time(&st, se);
         let items = self.backend.instances(study, series).await?;
-        Ok(items
+        let mut out: Vec<Entry> = items
             .iter()
             .map(|i| self.instance_entry(a, &st, parent, i))
-            .collect())
+            .collect();
+        if self.opts.yaml.is_some() {
+            let described: Vec<Entry> = out
+                .iter()
+                .map(|e| {
+                    let stem = e.name.strip_suffix(".dcm").unwrap_or(&e.name);
+                    yaml_entry(format!("{stem}.yaml"), e.node.clone(), e.attr.time)
+                })
+                .collect();
+            out.extend(described);
+            let node = Node::Series(a.clone(), study.clone(), series.clone());
+            out.push(yaml_entry("series.yaml".into(), node, system(parent)));
+        }
+        Ok(out)
     }
 
     fn patient(&self, p: &Patient) -> Entry {
@@ -362,6 +419,19 @@ impl Tree {
                 attr,
             });
         }
+    }
+}
+
+/// The YAML file that describes `node`.
+fn yaml_entry(name: String, node: Node, time: SystemTime) -> Entry {
+    Entry {
+        name,
+        node: Node::Yaml(Box::new(node)),
+        attr: Attr {
+            kind: Kind::File,
+            size: None,
+            time,
+        },
     }
 }
 

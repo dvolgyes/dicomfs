@@ -31,6 +31,8 @@ pub enum Node {
     Study(Anchor, Uid),
     Series(Anchor, Uid, Uid),
     Instance(Anchor, InstanceKey),
+    /// The YAML file that describes a study, series or instance node.
+    Yaml(Box<Node>),
     /// The empty marker file in a listing that stopped at the limit.
     Truncated(Box<Node>),
 }
@@ -40,6 +42,9 @@ pub enum Node {
 pub enum Content {
     Empty,
     Instance(InstanceKey),
+    InstanceYaml(InstanceKey),
+    StudyYaml(Uid),
+    SeriesYaml(Uid, Uid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +85,10 @@ impl Node {
             Node::Study(Anchor::Day(d), _) => Node::Day(*d),
             Node::Series(a, study, _) => Node::Study(a.clone(), study.clone()),
             Node::Instance(a, k) => Node::Series(a.clone(), k.study.clone(), k.series.clone()),
+            Node::Yaml(n) => match &**n {
+                Node::Instance(..) => n.parent()?,
+                _ => (**n).clone(),
+            },
             Node::Truncated(dir) => (**dir).clone(),
         })
     }
@@ -89,6 +98,12 @@ impl Node {
         match self {
             Node::Instance(_, k) => Some(Content::Instance(k.clone())),
             Node::Truncated(_) => Some(Content::Empty),
+            Node::Yaml(n) => match &**n {
+                Node::Study(_, uid) => Some(Content::StudyYaml(uid.clone())),
+                Node::Series(_, st, se) => Some(Content::SeriesYaml(st.clone(), se.clone())),
+                Node::Instance(_, k) => Some(Content::InstanceYaml(k.clone())),
+                _ => None,
+            },
             _ => None,
         }
     }
