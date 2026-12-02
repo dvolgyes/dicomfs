@@ -1,4 +1,4 @@
-//! DICOMweb (QIDO-RS, WADO-RS) backend for dicomfs.
+//! DICOMweb (QIDO-RS, WADO-RS, STOW-RS) backend for dicomfs.
 //!
 //! Searches send an explicit `includefield` list, because servers leave out some attributes
 //! of `includefield=all`. They page with `limit` and `offset`. The client follows no
@@ -7,6 +7,7 @@
 
 mod multipart;
 mod qido;
+mod stow;
 
 use std::{fmt, net::IpAddr, time::Duration};
 
@@ -97,6 +98,8 @@ pub struct DicomWeb {
     timeout: Duration,
     max_listing_bytes: u64,
     client: Client,
+    /// Client of stores: a read timeout would end an upload that takes longer than one.
+    stores: Client,
 }
 
 impl DicomWeb {
@@ -113,19 +116,28 @@ impl DicomWeb {
         }
         base.set_query(None);
         base.set_fragment(None);
-        let mut builder = Client::builder()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(config.timeout)
-            .read_timeout(config.timeout)
-            .user_agent(concat!("dicomfs/", env!("CARGO_PKG_VERSION")));
-        if let Some(pem) = &config.ca {
-            let certs = Certificate::from_pem_bundle(pem).map_err(|_| ConfigError::Ca)?;
-            if certs.is_empty() {
-                return Err(ConfigError::Ca);
+        let certs = match &config.ca {
+            Some(pem) => {
+                let certs = Certificate::from_pem_bundle(pem).map_err(|_| ConfigError::Ca)?;
+                if certs.is_empty() {
+                    return Err(ConfigError::Ca);
+                }
+                certs
             }
-            builder = builder.tls_certs_merge(certs);
-        }
-        let client = builder.build().map_err(ConfigError::Client)?;
+            None => Vec::new(),
+        };
+        let builder = || {
+            Client::builder()
+                .redirect(redirect::Policy::none())
+                .connect_timeout(config.timeout)
+                .user_agent(concat!("dicomfs/", env!("CARGO_PKG_VERSION")))
+                .tls_certs_merge(certs.clone())
+        };
+        let client = builder()
+            .read_timeout(config.timeout)
+            .build()
+            .map_err(ConfigError::Client)?;
+        let stores = builder().build().map_err(ConfigError::Client)?;
         Ok(Self {
             id: BackendId::new("dicomweb", base.as_str()),
             base,
@@ -133,6 +145,7 @@ impl DicomWeb {
             timeout: config.timeout,
             max_listing_bytes: config.max_listing_bytes,
             client,
+            stores,
         })
     }
 
@@ -145,7 +158,10 @@ impl DicomWeb {
     }
 
     fn get(&self, url: Url, accept: &'static str) -> RequestBuilder {
-        let r = self.client.get(url).header(header::ACCEPT, accept);
+        self.authorized(self.client.get(url).header(header::ACCEPT, accept))
+    }
+
+    fn authorized(&self, r: RequestBuilder) -> RequestBuilder {
         match &self.token {
             Some(t) => r.header(header::AUTHORIZATION, t.0.clone()),
             None => r,

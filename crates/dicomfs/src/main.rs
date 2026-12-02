@@ -94,12 +94,12 @@ type Server = (Arc<dyn Backend>, Option<Arc<dyn Upload>>);
 fn backend(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
     let dimse = args.server.dimse();
     if let Some(config) = args.server.dicomweb(std::env::var("DICOMFS_TOKEN").ok())? {
-        let b = DicomWeb::new(config)?;
+        let b = Arc::new(DicomWeb::new(config)?);
         if dimse.is_some() {
             tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");
         }
         tracing::info!(backend = %b.id(), "using DICOMweb");
-        return Ok((Arc::new(b), None));
+        return Ok((b.clone(), Some(b)));
     }
     if let Some(config) = dimse {
         let b = Dimse::new(config)?;
