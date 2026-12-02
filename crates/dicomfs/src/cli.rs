@@ -157,6 +157,11 @@ pub(crate) struct UploadArgs {
         requires = "upload"
     )]
     concurrency: u16,
+    /// Checks that each file in `upload/` is complete Part 10 DICOM before it is sent, and
+    /// refuses other files with `EINVAL`. Without it, dicomfs reads only the identity of the
+    /// file (its UIDs) and the server decides about the rest.
+    #[arg(long = "verify-dcm-upload", requires = "upload")]
+    verify: bool,
 }
 
 impl UploadArgs {
@@ -181,6 +186,7 @@ impl UploadArgs {
             spool,
             max_bytes: self.max_bytes,
             concurrency: self.concurrency.into(),
+            verify: self.verify,
         })
     }
 }
@@ -430,6 +436,7 @@ mod tests {
             "--upload-spool=/s",
             "--upload-max-bytes=1MiB",
             "--upload-concurrency=2",
+            "--verify-dcm-upload",
         ] {
             let alone = Cli::try_parse_from(["dicomfs", "mount", "/mnt", flag]);
             assert!(alone.is_err(), "{flag} without --upload");
@@ -457,6 +464,7 @@ mod tests {
         assert_eq!(defaults.spool, Path::new("/run/user/7/dicomfs"));
         assert_eq!(defaults.max_bytes, 1 << 30);
         assert_eq!(defaults.concurrency, 4);
+        assert!(!defaults.verify, "the server decides by default");
         assert!(u.uploading(Arc::clone(&to), None).is_err());
         assert!(u.uploading(Arc::clone(&to), Some(OsString::new())).is_err());
 
@@ -465,11 +473,13 @@ mod tests {
             "--upload-spool=/s",
             "--upload-max-bytes=5",
             "--upload-concurrency=9",
+            "--verify-dcm-upload",
         ])
         .uploading;
         let given = u.uploading(to, None).expect("spool given");
         assert_eq!(given.spool, Path::new("/s"));
         assert_eq!((given.max_bytes, given.concurrency), (5, 9));
+        assert!(given.verify);
     }
 
     #[test]

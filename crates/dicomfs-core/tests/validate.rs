@@ -8,7 +8,7 @@ use dicom_core::{
 };
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
-use dicomfs_core::{Invalid, Item, Uid, validate};
+use dicomfs_core::{Invalid, Item, Uid, identify, validate};
 use dicomfs_testkit::{Archive, fixture};
 use proptest::{prelude::any, sample::Index};
 
@@ -306,5 +306,100 @@ proptest::proptest! {
         f.extend_from_slice(b"DICM");
         f.extend_from_slice(&body);
         let _ = check(&f);
+    }
+}
+
+fn identity(f: &[u8]) -> Result<Item, Invalid> {
+    identify(Cursor::new(f), LIMIT)
+}
+
+/// Offset of the end of the top-level Series Instance UID element.
+fn series_end(f: &[u8], start: usize) -> usize {
+    let cuts = boundaries(f, start);
+    let at = cuts
+        .iter()
+        .position(|&b| f[b..b + 4] == [0x20, 0, 0x0E, 0])
+        .expect("Series Instance UID");
+    cuts[at + 1]
+}
+
+#[test]
+fn identify_reads_the_same_identity_as_validate() {
+    for f in fixture::standard() {
+        assert_eq!(identity(&f).expect("identity"), check(&f).expect("valid"));
+    }
+}
+
+#[test]
+fn identify_passes_exactly_the_cuts_after_the_series_uid() {
+    for f in fixture::standard() {
+        let full = check(&f).expect("valid");
+        let start = usize::try_from(full.data_offset).expect("small");
+        let end = series_end(&f, start);
+        for cut in 0..f.len() {
+            match identity(&f[..cut]) {
+                Ok(item) => {
+                    assert!(cut >= end, "cut at {cut} before {end} passed");
+                    assert_eq!(item.key, full.key);
+                    assert_eq!(item.len, cut as u64);
+                }
+                Err(_) => assert!(cut < end, "cut at {cut} after {end} failed"),
+            }
+        }
+    }
+}
+
+#[test]
+fn identify_refuses_files_without_an_identity() {
+    assert_eq!(reason(identity(b"")), "no DICM prefix");
+    assert_eq!(reason(identity(b"hello\n")), "no DICM prefix");
+    let mut f = vec![0; 128];
+    f.extend_from_slice(b"DICM");
+    assert!(identity(&f).is_err());
+    let f = with_ts(object("../../x"), uids::EXPLICIT_VR_LITTLE_ENDIAN);
+    assert!(matches!(identity(&f), Err(Invalid::Attribute(e)) if e.tag == tags::SOP_INSTANCE_UID));
+    let mut o = object("1.2.3.4.5");
+    o.remove_element(tags::SERIES_INSTANCE_UID);
+    let f = with_ts(o, uids::EXPLICIT_VR_LITTLE_ENDIAN);
+    assert!(
+        matches!(identity(&f), Err(Invalid::Attribute(e)) if e.tag == tags::SERIES_INSTANCE_UID)
+    );
+}
+
+#[test]
+fn identify_ignores_the_meta_group_identity_and_the_limit_still_applies() {
+    let mut f = with_ts(object("1.2.3.4.5"), uids::EXPLICIT_VR_LITTLE_ENDIAN);
+    let at = f
+        .windows(9)
+        .position(|w| w == b"1.2.3.4.5")
+        .expect("UID in the meta group");
+    f[at..at + 9].copy_from_slice(b"1.2.3.4.6");
+    assert!(check(&f).is_err());
+    let item = identity(&f).expect("identity of the data set");
+    assert_eq!(item.key.instance, Uid::parse("1.2.3.4.5").expect("UID"));
+    let limit = f.len() as u64 - 1;
+    assert!(matches!(
+        identify(Cursor::new(&f), limit),
+        Err(Invalid::TooLarge { .. })
+    ));
+}
+
+proptest::proptest! {
+    #[test]
+    fn fuzz_damaged_files_never_panic_in_identify(
+        file in 0..9_usize,
+        cut in any::<Index>(),
+        flips in proptest::collection::vec((any::<Index>(), any::<u8>()), 0..8),
+    ) {
+        let mut f = fixture::standard().swap_remove(file);
+        for (i, b) in flips {
+            let at = i.index(f.len());
+            f[at] = b;
+        }
+        f.truncate(cut.index(f.len() + 1));
+        if let Ok(item) = identity(&f) {
+            proptest::prop_assert_eq!(item.len, f.len() as u64);
+            proptest::prop_assert!(item.data_offset <= item.len);
+        }
     }
 }

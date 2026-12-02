@@ -195,6 +195,7 @@ fn uploads<B: Backend + Upload + 'static>(
             spool: spool.path().join("spool"),
             max_bytes: 1 << 30,
             concurrency: 2,
+            verify: true,
         };
         dicomfs::mount(
             b.clone(),

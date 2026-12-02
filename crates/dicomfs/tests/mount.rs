@@ -37,6 +37,7 @@ struct Mounted {
     upload: bool,
     spool: TempDir,
     max_bytes: u64,
+    verify: bool,
 }
 
 /// Mounts with listings that expire at once, so that the backend sees every listing request
@@ -82,6 +83,7 @@ fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("spool"),
         max_bytes: 1 << 30,
+        verify: false,
     };
     m.start(limit, cache, disk);
     Some(m)
@@ -111,6 +113,7 @@ impl Mounted {
                 spool: self.spool.path().to_owned(),
                 max_bytes: self.max_bytes,
                 concurrency: 2,
+                verify: self.verify,
             }),
         };
         let backend = self.backend.clone();
@@ -618,6 +621,14 @@ fn uploading() -> Option<Mounted> {
     Some(m)
 }
 
+fn verifying() -> Option<Mounted> {
+    let mut m = mounted(100)?;
+    m.upload = true;
+    m.verify = true;
+    m.start(100, Policy::default(), None);
+    Some(m)
+}
+
 fn mode(p: &Path) -> u32 {
     fs::metadata(p).expect("stat").permissions().mode() & 0o7777
 }
@@ -925,7 +936,7 @@ fn a_new_copy_onto_a_stored_path_replaces_it() {
 
 #[test]
 fn an_edit_of_a_stored_file_starts_from_the_server_copy() {
-    let Some(m) = uploading() else { return };
+    let Some(m) = verifying() else { return };
     let k = first_key();
     let f = held_out(&m, &k);
     let p = m.path("upload/x.dcm");
@@ -1024,4 +1035,50 @@ fn emptying_a_stored_file_fails_and_removes_it() {
     eventually("emptied files leave", || names(&dir).is_empty());
     assert_eq!(m.backend.calls(Op::Store), 3, "empty files are never sent");
     assert_eq!(fs::read(m.file(&key)).expect("the server keeps it"), file);
+}
+
+#[test]
+fn only_verification_refuses_a_cut_file_before_sending_it() {
+    for verify in [false, true] {
+        let Some(m) = (if verify { verifying() } else { uploading() }) else {
+            return;
+        };
+        let f = held_out(&m, &first_key());
+        let (closed, sent) = if verify {
+            (Some(Errno::EINVAL), 0)
+        } else {
+            (Some(Errno::EIO), 1)
+        };
+        let p = m.path("upload/cut.dcm");
+        assert_eq!(written(&p, &f[..f.len() - 1]), closed, "verify: {verify}");
+        assert_eq!(m.backend.calls(Op::Store), sent, "verify: {verify}");
+        eventually("the failed file leaves", || {
+            names(&m.path("upload")).is_empty()
+        });
+    }
+}
+
+#[test]
+fn files_without_an_identity_fail_and_are_never_sent() {
+    for verify in [false, true] {
+        let Some(m) = (if verify { verifying() } else { uploading() }) else {
+            return;
+        };
+        let created = fs::File::create(m.path("upload/new.dcm")).expect("create");
+        assert_eq!(nix::unistd::close(created), Err(Errno::EINVAL));
+        let empty = source(&m, "e.dcm", b"");
+        assert!(!run(Command::new("cp").arg(&empty).arg(m.path("upload/"))));
+        Command::new("touch")
+            .arg(m.path("upload/t.dcm"))
+            .status()
+            .expect("touch runs");
+        assert_eq!(
+            written(&m.path("upload/w.dcm"), b"not DICOM\n"),
+            Some(Errno::EINVAL)
+        );
+        eventually("the failed files leave", || {
+            names(&m.path("upload")).is_empty()
+        });
+        assert_eq!(m.backend.calls(Op::Store), 0, "verify: {verify}");
+    }
 }

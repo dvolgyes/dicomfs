@@ -25,7 +25,7 @@ const ITEM: Tag = Tag(0xFFFE, 0xE000);
 const ITEM_END: Tag = Tag(0xFFFE, 0xE00D);
 const SEQUENCE_END: Tag = Tag(0xFFFE, 0xE0DD);
 
-/// Identity and encoding of an instance, taken from a validated Part 10 file.
+/// Identity and encoding of an instance, taken from a Part 10 file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub key: InstanceKey,
@@ -73,7 +73,8 @@ pub type Source<'a> = dyn AsyncRead + Send + Unpin + 'a;
 /// Write access to a DICOM archive.
 #[async_trait]
 pub trait Upload: Send + Sync + fmt::Debug {
-    /// Stores one validated Part 10 file; `file` reads from its start and holds `item.len` bytes.
+    /// Stores one Part 10 file with the identity `item`; `file` reads from its start and holds
+    /// `item.len` bytes.
     async fn store(&self, file: &mut Source<'_>, item: &Item) -> Result<Receipt, UploadError>;
 }
 
@@ -101,7 +102,20 @@ fn malformed<T>(reason: &'static str, at: u64) -> Result<T, Invalid> {
 /// The file meta group and the data set must parse to the exact end of the file, nested
 /// sequences and encapsulated pixel data included; the meta group must name the same SOP
 /// class and instance as the data set. Memory use does not depend on the file size.
-pub fn validate<R: Read + Seek>(mut file: R, limit: u64) -> Result<Item, Invalid> {
+pub fn validate<R: Read + Seek>(file: R, limit: u64) -> Result<Item, Invalid> {
+    inspect(file, limit, true)
+}
+
+/// Reads the identity of a Part 10 file of at most `limit` bytes, without checking the rest.
+///
+/// The file meta group and the data set up to the Series Instance UID must parse, and the
+/// identifying UIDs must be valid; content after them is not read. A file without an identity,
+/// such as an empty or non-DICOM file, fails.
+pub fn identify<R: Read + Seek>(file: R, limit: u64) -> Result<Item, Invalid> {
+    inspect(file, limit, false)
+}
+
+fn inspect<R: Read + Seek>(mut file: R, limit: u64, full: bool) -> Result<Item, Invalid> {
     let len = file.seek(SeekFrom::End(0))?;
     if len > limit {
         return Err(Invalid::TooLarge { limit });
@@ -132,7 +146,7 @@ pub fn validate<R: Read + Seek>(mut file: R, limit: u64) -> Result<Item, Invalid
             return malformed("meta group beyond the end of the file", at);
         }
         let range = (h.tag, Tag(0x0002, 0xFFFF));
-        Walk::new(&mut dec, end, range, false).run(&META, &mut meta)?;
+        Walk::new(&mut dec, end, range, false, None).run(&META, &mut meta)?;
         end
     };
 
@@ -145,14 +159,17 @@ pub fn validate<R: Read + Seek>(mut file: R, limit: u64) -> Result<Item, Invalid
     let mut data = InMemDicomObject::new_empty();
     let mut dec = decoder(&mut r, ts, data_offset)?;
     let range = (Tag(0x0002, 0xFFFF), Tag(0xFFFF, 0xFFFF));
-    Walk::new(&mut dec, len, range, implicit).run(&DATA, &mut data)?;
+    let stop = (!full).then_some(tags::SERIES_INSTANCE_UID);
+    Walk::new(&mut dec, len, range, implicit, stop).run(&DATA, &mut data)?;
 
     let instance = attributes::instance(&data)?;
     let class = attributes::uid(&data, tags::SOP_CLASS_UID)?;
-    if attributes::uid(&meta, tags::MEDIA_STORAGE_SOP_CLASS_UID)? != class {
+    if full && attributes::uid(&meta, tags::MEDIA_STORAGE_SOP_CLASS_UID)? != class {
         return malformed("meta SOP class differs from the data set", data_offset);
     }
-    if attributes::uid(&meta, tags::MEDIA_STORAGE_SOP_INSTANCE_UID)? != instance.key.instance {
+    if full
+        && attributes::uid(&meta, tags::MEDIA_STORAGE_SOP_INSTANCE_UID)? != instance.key.instance
+    {
         return malformed("meta SOP instance differs from the data set", data_offset);
     }
     Ok(Item {
@@ -211,15 +228,18 @@ struct Walk<'d, D> {
     /// Top-level tags must ascend after the first and stay at or below the second.
     range: (Tag, Tag),
     implicit: bool,
+    /// The walk ends after the top-level element with this tag, or after a later one.
+    stop: Option<Tag>,
 }
 
 impl<'d, D: StatefulDecode> Walk<'d, D> {
-    fn new(dec: &'d mut D, end: u64, range: (Tag, Tag), implicit: bool) -> Self {
+    fn new(dec: &'d mut D, end: u64, range: (Tag, Tag), implicit: bool, stop: Option<Tag>) -> Self {
         Self {
             dec,
             end,
             range,
             implicit,
+            stop,
         }
     }
 
@@ -228,6 +248,9 @@ impl<'d, D: StatefulDecode> Walk<'d, D> {
         let (mut last, max) = self.range;
         loop {
             let at = self.dec.position();
+            if stack.is_empty() && self.stop.is_some_and(|s| last >= s) {
+                return Ok(());
+            }
             if at == self.end && stack.is_empty() {
                 return Ok(());
             }

@@ -6,8 +6,10 @@
 //! file's lock, so no byte changes between validation and the end of the store.
 //!
 //! The close of a handle with write access (`flush`) and `fsync` store a changed file and
-//! return the error of a failed store. An empty file fails, so that emptying a stored file
-//! reports the error; a shell redirect closes its first, still empty, descriptor with that
+//! return the error of a failed store. A file without a readable identity fails with
+//! `EINVAL` before anything is sent: a file that is not DICOM, and an empty file, also one
+//! that was never written. With `verify`, every file that is not complete Part 10 DICOM
+//! fails the same way. A shell redirect closes its first, still empty, descriptor with that
 //! error and stores at the close after the write. The last release stores a file that is
 //! still changed, and removes from `upload/` a file without a successful store. A failed file
 //! stays until then, because the other handles of a forked or duplicated writer can still
@@ -23,7 +25,7 @@ use std::{
 };
 
 use dicomfs_cache::CachedBackend;
-use dicomfs_core::{Item, Upload, validate};
+use dicomfs_core::{Item, Upload, identify, validate};
 use dicomfs_vfs::{Node, Tree};
 use fuser::Errno;
 use tokio::{
@@ -43,6 +45,9 @@ pub struct Uploading {
     pub max_bytes: u64,
     /// Most stores at a time; at least 1.
     pub concurrency: usize,
+    /// Checks the whole file before a store. Otherwise only its identity is read, and the
+    /// server decides about the rest.
+    pub verify: bool,
 }
 
 #[derive(Debug)]
@@ -52,6 +57,7 @@ pub(crate) struct Writes {
     cache: Arc<CachedBackend>,
     spool: PathBuf,
     max: u64,
+    verify: bool,
     permits: Semaphore,
     open: Mutex<HashMap<u64, Slot>>,
 }
@@ -97,6 +103,7 @@ impl Writes {
             cache,
             spool: u.spool,
             max: u.max_bytes,
+            verify: u.verify,
             permits: Semaphore::new(u.concurrency.max(1)),
             open: Mutex::default(),
         })
@@ -180,14 +187,16 @@ impl Writes {
         Ok(s.len)
     }
 
-    /// Stores the file if it changed since its last store.
+    /// Stores the file if it changed since its last store. A file that was never written and
+    /// never stored fails with `EINVAL`.
     pub(crate) async fn flush(&self, ino: u64, node: &Node) -> Result<(), Errno> {
         let spool = self.spool(ino)?;
         let s = spool.lock().await;
-        if !self.dirty(node) {
-            return Ok(());
+        match self.tree.upload(node) {
+            Some(f) if f.dirty => self.store(ino, node, &s).await,
+            Some(f) if f.stored.is_none() => Err(Errno::EINVAL),
+            _ => Ok(()),
         }
-        self.store(ino, node, &s).await
     }
 
     /// Ends one use of the file. The last one stores a changed file, removes a file without a
@@ -243,13 +252,20 @@ impl Writes {
         let _permit = self.permits.acquire().await.map_err(|_| Errno::EIO)?;
         let check = f.try_clone().map_err(|e| io(&e))?;
         let max = self.max;
-        let item = tokio::task::spawn_blocking(move || validate(&check, max))
-            .await
-            .map_err(|_| Errno::EIO)?
-            .map_err(|e| {
-                tracing::warn!(ino, error = %e, "refused a file in upload/ before sending it");
-                invalid(&e)
-            })?;
+        let verify = self.verify;
+        let item = tokio::task::spawn_blocking(move || {
+            if verify {
+                validate(&check, max)
+            } else {
+                identify(&check, max)
+            }
+        })
+        .await
+        .map_err(|_| Errno::EIO)?
+        .map_err(|e| {
+            tracing::warn!(ino, error = %e, "refused a file in upload/ before sending it");
+            invalid(&e)
+        })?;
         let mut src = tokio::fs::File::from_std(f.try_clone().map_err(|e| io(&e))?);
         src.rewind().await.map_err(|e| io(&e))?;
         match self.to.store(&mut src, &item).await {
