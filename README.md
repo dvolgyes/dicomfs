@@ -132,9 +132,11 @@ cp scan/*.dcm ~/pacs/upload/batch1/
 ```
 
 - dicomfs stores a file when a writer closes it (or calls `fsync`), and `close` returns the error of a failed store.
-  `cp` and `rsync` report this error; a shell redirect (`>`) does not.
-- Before it sends anything, dicomfs checks that the file is complete Part 10 DICOM with valid UIDs.
-  Other files, empty files included, fail with `EINVAL`.
+  `cp` and `rsync` report this error; a shell redirect (`>`) and the uutils `touch` do not.
+- Before it sends anything, dicomfs reads the identity of the file: its file meta group, and its Study, Series and SOP Instance UIDs.
+  A file without a valid identity fails with `EINVAL` and is never sent: a file that is not DICOM, and an empty file, also one that was never written.
+  By default, dicomfs does not check the rest of the file, and the server decides about it.
+- With `--verify-dcm-upload`, dicomfs also checks that the whole file is complete Part 10 DICOM, and refuses other files with `EINVAL` before it sends anything.
 - After a successful store, the file stays in `upload/`.
   dicomfs keeps only its path and the UIDs of the instance; a read of the file fetches the instance from the server.
   The instance shows in `studies/`, `patients/` and the other views at their next listing.
@@ -152,7 +154,7 @@ cp scan/*.dcm ~/pacs/upload/batch1/
 
 | Error of `close` or `fsync` | Cause |
 | -- | -- |
-| `EINVAL` | The file is not complete Part 10 DICOM |
+| `EINVAL` | The file has no valid identity (it is empty or not DICOM), or, with `--verify-dcm-upload`, it is not complete Part 10 DICOM |
 | `EFBIG` | The file is larger than `--upload-max-bytes` (a `write` fails with it too), or the server refused its size |
 | `EEXIST` | The server reported a duplicate SOP Instance UID |
 | `EACCES` | The server refused the credentials |
@@ -232,6 +234,7 @@ It is off by default.
 | `--upload-spool DIR` | `$XDG_RUNTIME_DIR/dicomfs` | Directory of the content of open files in `upload/` (mode 0700) |
 | `--upload-max-bytes SIZE` | 1GiB | Largest file accepted in `upload/` |
 | `--upload-concurrency N` | 4 | Most files stored at a time |
+| `--verify-dcm-upload` | off | Checks that each file is complete Part 10 DICOM before it is sent |
 
 Times use units, such as `90s`, `5m`, `1h 30m` or `30d`.
 Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
@@ -249,7 +252,8 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
   When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
   A retrieve first asks the peer for the SOP class of the instance, so it uses two associations.
 - Upload: a server that keeps its first copy of a SOP Instance UID reports success for a changed copy, and the path then reads the first copy.
-  A writer killed exactly between two DICOM elements can leave a valid but incomplete file, which dicomfs stores.
+  Without `--verify-dcm-upload`, a file that is cut after its UIDs, for example by a killed writer, is sent, and a server that does not check it can store it; Orthanc stores such a file over STOW-RS.
+  With the flag, only a cut exactly between two top-level DICOM elements passes, and copy tools, which write in large blocks, practically never make one.
   A slow store does not stop at Ctrl-C; it ends at its success, failure or timeout.
   The spool can hold up to `--upload-concurrency` × `--upload-max-bytes` while stores run.
 

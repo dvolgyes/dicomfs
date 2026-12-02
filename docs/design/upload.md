@@ -26,6 +26,10 @@ These decisions come from the user (2026-12-02):
 6. A new write to a stored path stores again.
    Success maps the path to the new instance, and failure removes the entry.
 7. Open files keep their content in a spool in RAM (`$XDG_RUNTIME_DIR/dicomfs`), with a limit of 1 GiB for each file.
+8. A file without an identity, such as an empty file or a file that is not DICOM, is not a valid upload.
+   dicomfs never sends it, its close fails, and it does not stay in `upload/`.
+9. Full local verification of the file is optional, with `--verify-dcm-upload`.
+   Without the flag, dicomfs reads only the identity of the file, and the server decides about the rest.
 
 ## Design
 
@@ -63,7 +67,8 @@ The result of a store applies only when the entry is still present and its gener
   `link`, `symlink` and `mknod` in `upload/` give `EPERM`.
 - Every operation on one entry holds the lock of that entry, so no byte changes between validation and the end of the store.
 - `flush` (each `close(2)` of a handle with write access) and `fsync` store a changed entry and return the error of a failed store.
-  An empty entry fails, so that an emptied stored file reports the error.
+  An entry without an identity fails with `EINVAL` (see Validation); so does an entry that was never written and never stored, so that `touch` and `cp` of an empty file fail.
+  An emptied stored file fails the same way.
   The last `release` stores an entry that is still changed, and removes an entry that has no successful store.
   A failed entry stays until the last release, because the other handles of a forked or duplicated writer can still complete it.
 - At most `--upload-concurrency` stores run at a time.
@@ -74,15 +79,24 @@ The result of a store applies only when the entry is still present and its gener
 
 ### Validation
 
-`dicomfs_core::validate` reads the spool before any request, within `--upload-max-bytes`.
+dicomfs reads the spool before any request, within `--upload-max-bytes`, in one of two depths.
+
+By default, `dicomfs_core::identify` reads only the identity of the file.
 It needs these properties:
 
-- the preamble and `DICM`, and a file meta group that parses;
-- a data set that parses to the end, with no bytes after it;
-- valid Study, Series and SOP Instance UIDs;
+- the preamble and `DICM`, and a file meta group that parses, with a transfer syntax that dicomfs can read;
+- a data set that parses up to and including the Series Instance UID;
+- valid SOP Class, SOP Instance, Study and Series UIDs.
+
+It does not read the data set after the Series Instance UID.
+So a file that is cut or damaged after its UIDs goes to the server, and the server decides.
+
+With `--verify-dcm-upload`, `dicomfs_core::validate` also needs these properties:
+
+- a data set that parses to the end, with no bytes after it, nested sequences and encapsulated pixel data included;
 - meta `MediaStorageSOPClassUID` and `MediaStorageSOPInstanceUID` equal to the values in the data set.
 
-A file without these properties gives `EINVAL`, and nothing goes to the server.
+A file without the properties of its depth gives `EINVAL`, and nothing goes to the server.
 The values are untrusted: dicomfs uses them only as UIDs and cache keys.
 
 ### The `Upload` trait
@@ -148,7 +162,7 @@ Spike S6 recorded the answers of the pinned Orthanc image with its default confi
 - STOW-RS of a new instance: 200.
 - STOW-RS of an instance that exists: 200, with the same answer; Orthanc keeps its first copy.
 - STOW-RS of a truncated file: 200, and Orthanc stores it.
-  So client validation is necessary.
+  So only `--verify-dcm-upload` keeps such a file from Orthanc.
 - STOW-RS of a text file: 400.
 - C-STORE of an instance that exists: success.
 
@@ -157,8 +171,8 @@ Spike S6 recorded the answers of the pinned Orthanc image with its default confi
 | Threat | Control | Verification |
 | -- | -- | -- |
 | Writes reach the server through the browse tree | `RO` mount without `--upload`; one predicate for every changing callback; modes 0500 and 0400 outside `upload/` | unit tests of each changing operation for each view; mount tests for each errno |
-| A file that is not DICOM, or a partial file, reaches the server | validation before any request; empty entries fail; the entry lock covers validation and store | mount tests with text, truncated and empty files and with shell redirects; Orthanc test with a truncated file |
-| A hostile file uses too much memory or disk | bounded parse; `--upload-max-bytes`; unnamed spool files; `--upload-concurrency` | fuzz test of `validate`; `EFBIG` mount test |
+| A file that is not DICOM, or a partial file, reaches the server | identity read before any request; full validation with `--verify-dcm-upload`; never-written and empty entries fail; the entry lock covers validation and store | mount tests with text, empty, never-written and truncated files, with and without the flag, and with shell redirects; Orthanc test with a truncated file and the flag |
+| A hostile file uses too much memory or disk | bounded parse; `--upload-max-bytes`; unnamed spool files; `--upload-concurrency` | fuzz tests of `validate` and `identify`; `EFBIG` mount test |
 | Hostile names or UIDs become paths | name checks in `Uploads`; UIDs only as keys | property tests of names |
 | Other users read uploads | no `allow_other`; modes 0700 and 0600; private spool directory | mode tests; refusal of a spool that others can access |
 | Patient data in logs or errors | errors carry status codes and reasons; logs carry inode numbers, not names | review of messages |
@@ -173,7 +187,8 @@ The user owns these risks.
 
 - A server that keeps its first copy of a SOP Instance UID, such as Orthanc by default, reports success for a changed copy.
   The path then reads the first copy.
-- A writer killed exactly at an element boundary can leave a valid but incomplete data set, which dicomfs stores.
+- Without `--verify-dcm-upload`, a file cut or damaged after its UIDs goes to the server; Orthanc stores a truncated file over STOW-RS (S6).
+- With the flag, a writer killed exactly at a top-level element boundary after the UIDs can leave a valid but incomplete data set, which dicomfs stores.
 - DIMSE has no TLS.
 - The spool can hold up to `--upload-concurrency` × `--upload-max-bytes` while stores run, and more when many writers have files open.
 - A STOW-RS store measures the wait for the answer from the moment the last byte leaves dicomfs, not from the moment the server has it.
@@ -185,4 +200,5 @@ The user owns these risks.
 
 - Default test profile: the namespace (unit and property tests), the store lifecycle through a kernel mount with the fake backend (the tool matrix of S5, failures, overwrite, concurrency, limits), STOW-RS against wiremock and a slow TCP server, and C-STORE against a scripted SCP.
 - Profile `it`: with each backend, a copy into `upload/` of a mount over Orthanc stays listed, reads back, shows in `studies/`, reads the same through the other backend, and pydicom reads it.
-  A changed copy with the same UIDs succeeds and reads the first copy, a truncated file fails before any request, and a remount has an empty `upload/` and keeps the study.
+  A changed copy with the same UIDs succeeds and reads the first copy, a truncated file fails before any request with `--verify-dcm-upload`, and a remount has an empty `upload/` and keeps the study.
+  The `it` tests run with the flag, so the identity-only path is tested only with the fake backend.
