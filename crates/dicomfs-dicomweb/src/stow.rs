@@ -7,6 +7,8 @@
 //! instance as failed, or lists stored instances without it; Orthanc answers 200 also when it
 //! keeps an earlier copy. A 202 needs the instance among the stored ones. Failure reason 0111
 //! (duplicate) is [`UploadError::Exists`]. The client follows no URL of the response.
+//! A store refused with 401 is not sent again, because its file is read once; the token
+//! command runs again for the next store.
 //!
 //! The multipart boundary comes from the random keys of the standard library hasher. Only
 //! the framing depends on it, no security property.
@@ -20,7 +22,7 @@ use reqwest::{Body, StatusCode, header};
 use serde_json::Value;
 use tokio::{io::AsyncReadExt, sync::mpsc, time::timeout};
 
-use crate::{DicomWeb, SEARCH};
+use crate::{DicomWeb, SEARCH, authorized};
 
 const CHUNK: usize = 64 * 1024;
 const DUPLICATE: u64 = 0x0111;
@@ -43,8 +45,12 @@ impl Upload for DicomWeb {
         let body = Body::wrap_stream(stream::unfold(rx, |mut rx: Chunks| async move {
             rx.recv().await.map(|c| (c, rx))
         }));
-        let request = self
-            .authorized(self.stores.post(self.url(&["studies"])))
+        let used = self.credential().await.map_err(backend)?;
+        let mut post = self.stores.post(self.url(&["studies"]));
+        if let Some(c) = &used {
+            post = authorized(post, c);
+        }
+        let request = post
             .header(
                 header::CONTENT_TYPE,
                 format!(r#"multipart/related; type="application/dicom"; boundary={b}"#),
@@ -71,6 +77,11 @@ impl Upload for DicomWeb {
         .map_err(transport)?;
         let s = r.status();
         tracing::debug!(status = %s, "store");
+        if s == StatusCode::UNAUTHORIZED
+            && let Some(c) = &used
+        {
+            drop(self.renewed(c).await);
+        }
         let body = match s {
             StatusCode::OK | StatusCode::ACCEPTED | StatusCode::CONFLICT => {
                 timeout(self.timeout, self.body(r))

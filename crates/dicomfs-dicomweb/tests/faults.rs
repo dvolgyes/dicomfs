@@ -1,7 +1,7 @@
 //! Behavior of the DICOMweb backend against a scripted HTTP server: paging, client-side
 //! matching, retrieve framing and failure mapping.
 
-use std::time::Duration;
+use std::{fs, path::Path, time::Duration};
 
 use dicomfs_core::{
     Backend, BackendError, Field, InstanceKey, PatientKey, PatientQuery, StudyQuery, Uid,
@@ -24,6 +24,18 @@ fn config(server: &MockServer) -> Config {
         allow_insecure_http: false,
         ca: None,
     }
+}
+
+/// A token command that prints `t1`, `t2`, ... and counts its runs in `dir/runs`.
+fn counting(dir: &Path) -> Auth {
+    let script = dir.join("token.sh");
+    fs::write(&script, r#"echo x >> "$1"; echo "t$(( $(wc -l < "$1") ))""#).expect("script");
+    let runs = dir.join("runs");
+    Auth::command(&format!("sh {} {}", script.display(), runs.display())).expect("valid")
+}
+
+fn runs(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("runs")).map_or(0, |s| s.lines().count())
 }
 
 fn backend(server: &MockServer) -> DicomWeb {
@@ -142,6 +154,39 @@ async fn searches_send_basic_credentials() {
         .await
         .expect_err("refused");
     assert!(matches!(e, BackendError::Unauthorized), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_refused_request_gets_a_new_token_and_is_sent_once_more() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("dir");
+    let b = DicomWeb::new(Config {
+        auth: Some(counting(dir.path())),
+        ..config(&server)
+    })
+    .expect("valid");
+    b.prepare().await.expect("first token");
+    assert_eq!(runs(dir.path()), 1);
+    Mock::given(method("GET"))
+        .and(header("authorization", "Bearer t2"))
+        .respond_with(retrieve(&[part(b"DICM"), b"--XyZ--\r\n".to_vec()].concat()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    assert_eq!(fetch(&b).await.expect("renewed"), b"DICM");
+    assert_eq!((requests(&server).await.len(), runs(dir.path())), (2, 2));
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let e = b.studies(&StudyQuery::all(10)).await.expect_err("refused");
+    assert!(matches!(e, BackendError::Unauthorized), "{e:?}");
+    assert_eq!((requests(&server).await.len(), runs(dir.path())), (2, 3));
 }
 
 #[tokio::test]

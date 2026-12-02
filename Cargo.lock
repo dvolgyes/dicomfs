@@ -668,6 +668,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",

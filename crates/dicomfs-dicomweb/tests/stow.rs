@@ -1,6 +1,6 @@
 //! STOW-RS against a scripted HTTP server: request framing, response outcomes and failures.
 
-use std::{io::Cursor, time::Duration};
+use std::{fs, io::Cursor, path::Path, time::Duration};
 
 use dicomfs_core::{Item, Receipt, Upload, UploadError, validate};
 use dicomfs_dicomweb::{Auth, Config, DicomWeb};
@@ -11,16 +11,31 @@ use wiremock::{
     matchers::{header, method, path},
 };
 
-fn backend(url: &str) -> DicomWeb {
-    DicomWeb::new(Config {
+/// A token command that prints `t1`, `t2`, ... and counts its runs in `dir/runs`.
+fn counting(dir: &Path) -> Auth {
+    let script = dir.join("token.sh");
+    fs::write(&script, r#"echo x >> "$1"; echo "t$(( $(wc -l < "$1") ))""#).expect("script");
+    let runs = dir.join("runs");
+    Auth::command(&format!("sh {} {}", script.display(), runs.display())).expect("valid")
+}
+
+fn runs(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("runs")).map_or(0, |s| s.lines().count())
+}
+
+fn config(url: &str) -> Config {
+    Config {
         url: format!("{url}/dicom-web").parse().expect("URL"),
         auth: Some(Auth::bearer("t0ken").expect("token")),
         timeout: Duration::from_millis(500),
         max_listing_bytes: 64 * 1024,
         allow_insecure_http: false,
         ca: None,
-    })
-    .expect("loopback http is allowed")
+    }
+}
+
+fn backend(url: &str) -> DicomWeb {
+    DicomWeb::new(config(url)).expect("loopback http is allowed")
 }
 
 fn file() -> (Vec<u8>, Item) {
@@ -65,6 +80,42 @@ async fn store(server: &MockServer, reply: ResponseTemplate) -> Result<Receipt, 
         .await;
     let (f, item) = file();
     backend(&server.uri()).store(&mut f.as_slice(), &item).await
+}
+
+#[tokio::test]
+async fn a_refused_store_is_not_sent_again_and_the_next_one_has_a_new_token() {
+    let server = MockServer::start().await;
+    let (f, item) = file();
+    Mock::given(method("POST"))
+        .and(header("authorization", "Bearer t2"))
+        .respond_with(answer(
+            200,
+            &response(&[&sop(item.key.instance.as_str())], &[]),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().expect("dir");
+    let b = DicomWeb::new(Config {
+        auth: Some(counting(dir.path())),
+        ..config(&server.uri())
+    })
+    .expect("valid");
+    b.prepare().await.expect("first token");
+    let e = b
+        .store(&mut f.as_slice(), &item)
+        .await
+        .expect_err("refused");
+    assert!(matches!(e, UploadError::Unauthorized), "{e:?}");
+    let sent = || async { server.received_requests().await.expect("recorded").len() };
+    assert_eq!((sent().await, runs(dir.path())), (1, 2));
+    b.store(&mut f.as_slice(), &item)
+        .await
+        .expect("stored with the new token");
+    assert_eq!((sent().await, runs(dir.path())), (2, 2));
 }
 
 #[tokio::test]

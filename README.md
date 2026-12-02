@@ -56,13 +56,26 @@ dicomfs sends one of these to a DICOMweb service:
 
 - A bearer token, from `--token-file` or from the environment variable `DICOMFS_TOKEN`.
 - A user name and password (HTTP Basic), from `--username` and from `--password-file` or the environment variable `DICOMFS_PASSWORD`.
+- A bearer token that a program prints, from `--token-command`, for tokens that expire, such as OAuth2 tokens.
+
+```sh
+target/release/dicomfs mount ~/pacs --dicomweb-url https://pacs.example/dicom-web \
+    --token-command "gcloud auth print-access-token"
+```
+
+The token command is a program and its arguments, separated by whitespace.
+No shell runs it, so quotes and variables have no meaning; put other commands in a script.
+It gets no input and no `DICOMFS_TOKEN` or `DICOMFS_PASSWORD`, and its error output goes to the error output of dicomfs.
+It must end within 60 seconds with status 0, and print at most 64 KiB; the output without the whitespace around it is the token.
+It runs before the mount, again when its token is 5 minutes old, and again when the server answers 401.
+A search or retrieve that gets 401 is sent once more with the new token; a store is not sent again, and fails with `EACCES`.
 
 ```sh
 DICOMFS_PASSWORD=... target/release/dicomfs mount ~/pacs --dicomweb-url https://pacs.example/dicom-web --username alice
 ```
 
 A flag has priority over an environment variable.
-`--username` and `--token-file` exclude each other; with `--username`, `DICOMFS_TOKEN` is ignored.
+`--username`, `--token-file` and `--token-command` exclude each other; with one of them, `DICOMFS_TOKEN` is ignored.
 A token or password file must be a regular file of yours that only you can read (`chmod 600`).
 One line end at the end of a password file is not part of the password.
 Secrets are never given as flag values, because other users can see command lines.
@@ -263,6 +276,7 @@ It is off by default.
 | `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token (mode 0600) |
 | `--username USER` | none | User name for HTTP Basic authentication; excludes `--token-file` |
 | `--password-file FILE` | `DICOMFS_PASSWORD` | File that holds the password of `--username` (mode 0600) |
+| `--token-command "PROGRAM ARGS"` | none | Program that prints a bearer token; DICOMweb only |
 | `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots; only you or root may write to the file |
 | `--request-timeout TIME` | 30s | Limit of one search (DIMSE: of each wait for a message), of each wait for data during a retrieve, and of each wait during a store |
 | `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response (DIMSE: of all matches of one C-FIND) |

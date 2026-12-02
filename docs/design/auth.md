@@ -89,6 +89,8 @@ Residual risks, owner: the user.
 
 - A secret stays in process memory and can reach a core dump or swap.
 - The token program is trusted: it runs with the rights of the user.
+  When it is too slow, dicomfs kills the program, but not the processes that the program started.
+  A separate process group would allow that, but would also stop a program that asks for input on the terminal.
 - A DIMSE peer that ignores User Identity Negotiation accepts any identity; dicomfs cannot tell.
 - With `--allow-insecure-dimse` or `--allow-insecure-http`, credentials cross the network in clear.
 - A rejected association does not say why; a wrong passcode shows as "the server rejected the association".

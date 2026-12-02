@@ -21,13 +21,14 @@ memchr.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 dicomfs-testkit = { workspace = true, features = ["orthanc"] }
 proptest.workspace = true
 rcgen.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 tokio-rustls.workspace = true
 wiremock.workspace = true

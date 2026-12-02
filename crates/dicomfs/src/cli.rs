@@ -275,10 +275,20 @@ pub(crate) struct ServerArgs {
     #[arg(long, default_value = "DICOMFS")]
     calling_ae: String,
     /// File that holds the bearer token. Only its owner may read it (mode 0600 or stricter).
-    /// Without this flag and without `--username`, the token comes from the environment
-    /// variable `DICOMFS_TOKEN`.
+    /// Without this flag, `--username` and `--token-command`, the token comes from the
+    /// environment variable `DICOMFS_TOKEN`.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// Program that prints a bearer token, and its arguments, separated by whitespace; no
+    /// shell runs it. It runs before the mount, again when its token is 5 minutes old, and
+    /// again when the server refuses the token. It must end within 60 seconds with status 0.
+    #[arg(
+        long,
+        value_name = "PROGRAM ARGS",
+        requires = "dicomweb_url",
+        conflicts_with_all = ["token_file", "username", "password_file"]
+    )]
+    token_command: Option<String>,
     /// User name for HTTP Basic authentication. The password comes from `--password-file`,
     /// else from the environment variable `DICOMFS_PASSWORD`.
     #[arg(long, conflicts_with = "token_file")]
@@ -323,6 +333,9 @@ impl ServerArgs {
 
     /// The credentials of the flags, else of the environment.
     fn auth(&self, env: &Env) -> Result<Option<Auth>, String> {
+        if let Some(c) = &self.token_command {
+            return Auth::command(c).map(Some).map_err(|e| e.to_string());
+        }
         if let Some(user) = &self.username {
             let password = match &self.password_file {
                 Some(p) => private_file(p, "password file")?,
@@ -762,11 +775,31 @@ mod tests {
     }
 
     #[test]
+    fn the_token_command_replaces_the_environment() {
+        let both = env(Some("x"), Some("y"));
+        let want = Auth::command("get-token --scope a").expect("valid");
+        assert_eq!(
+            auth(&["--token-command= get-token  --scope a"], &both),
+            Ok(Some(want))
+        );
+        let e = auth(&["--token-command= "], &both).expect_err("empty");
+        assert!(e.contains("empty"), "{e}");
+    }
+
+    #[test]
     fn credential_flags_exclude_each_other() {
+        let url = "--dicomweb-url=https://pacs.test/web";
         for args in [
-            &["--username=u", "--token-file=/t"][..],
-            &["--password-file=/p"],
-            &["--token-file=/t", "--password-file=/p"],
+            &[url, "--username=u", "--token-file=/t"][..],
+            &[url, "--password-file=/p"],
+            &[url, "--token-file=/t", "--password-file=/p"],
+            &[url, "--token-command=t", "--token-file=/t"],
+            &[url, "--token-command=t", "--username=u"],
+            &[
+                "--dimse-host=pacs.test",
+                "--called-ae=PACS",
+                "--token-command=t",
+            ],
         ] {
             let mut all = vec!["dicomfs", "mount", "/m"];
             all.extend_from_slice(args);

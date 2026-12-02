@@ -11,7 +11,10 @@ use dicomfs_dicomweb::DicomWeb;
 use dicomfs_dimse::Dimse;
 use dicomfs_vfs::Options;
 use jiff::{ZonedDateTime, tz::TimeZone};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    runtime::Runtime,
+    signal::unix::{SignalKind, signal},
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::{CacheCommand, Cli, Command, Env, MountArgs};
@@ -52,7 +55,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     };
-    let (backend, store) = backend(&args)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let (backend, store) = backend(&args, &rt)?;
     let upload = if args.upload {
         Some(
             args.uploading
@@ -81,7 +85,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         read_ahead: args.read_ahead,
         max_instance: args.max_instance_mb << 20,
     };
-    let rt = tokio::runtime::Runtime::new()?;
     let mut mount = dicomfs::mount(backend, &args.mountpoint, settings, rt.handle().clone())?;
     tracing::info!(at = %args.mountpoint.display(), "mounted");
     rt.block_on(async {
@@ -102,10 +105,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 /// The backend as reader and as store of uploads.
 type Server = (Arc<dyn Backend>, Arc<dyn Upload>);
 
-fn backend(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
+fn backend(args: &MountArgs, rt: &Runtime) -> Result<Server, Box<dyn Error>> {
     let dimse = args.server.dimse();
     if let Some(config) = args.server.dicomweb(&Env::read())? {
         let b = Arc::new(DicomWeb::new(config)?);
+        rt.block_on(b.prepare())?;
         if dimse.is_some() {
             tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");
         }

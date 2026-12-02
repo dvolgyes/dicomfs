@@ -24,6 +24,7 @@ use reqwest::{Certificate, Client, RequestBuilder, Response, StatusCode, Url, he
 use tokio::io::AsyncWriteExt;
 
 pub use crate::auth::Auth;
+use crate::auth::Credential;
 use crate::multipart::{Event, MultipartError, Parser};
 
 /// Records requested per search request.
@@ -66,6 +67,8 @@ pub enum ConfigError {
     User,
     #[error("the password must not contain control characters")]
     Password,
+    #[error("the token command {0}")]
+    TokenCommand(String),
     #[error("the CA file holds no valid PEM certificate")]
     Ca,
     #[error("cannot set up the HTTP client: {0}")]
@@ -140,15 +143,45 @@ impl DicomWeb {
         u
     }
 
-    fn get(&self, url: Url, accept: &'static str) -> RequestBuilder {
-        self.authorized(self.client.get(url).header(header::ACCEPT, accept))
+    /// Runs the token command for the first time, if there is one.
+    pub async fn prepare(&self) -> Result<(), ConfigError> {
+        match &self.auth {
+            Some(a) => a.prepare().await,
+            None => Ok(()),
+        }
     }
 
-    fn authorized(&self, r: RequestBuilder) -> RequestBuilder {
+    fn get(&self, url: Url, accept: &'static str) -> RequestBuilder {
+        self.client.get(url).header(header::ACCEPT, accept)
+    }
+
+    /// The credential for the next request, if any.
+    async fn credential(&self) -> Result<Option<Credential>, BackendError> {
         match &self.auth {
-            Some(a) => r.header(header::AUTHORIZATION, a.header()),
-            None => r,
+            Some(a) => a.current().await.map(Some),
+            None => Ok(None),
         }
+    }
+
+    /// Sends a request with the credential. When the server answers 401 and the token
+    /// command gives a new token, the request is sent once more.
+    async fn send(&self, make: impl Fn() -> RequestBuilder) -> Result<Response, BackendError> {
+        let Some(used) = self.credential().await? else {
+            return make().send().await.map_err(transport);
+        };
+        let r = authorized(make(), &used).send().await.map_err(transport)?;
+        if r.status() != StatusCode::UNAUTHORIZED {
+            return Ok(r);
+        }
+        match self.renewed(&used).await {
+            Some(c) => authorized(make(), &c?).send().await.map_err(transport),
+            None => Ok(r),
+        }
+    }
+
+    /// A new credential after the server refused `used`.
+    async fn renewed(&self, used: &Credential) -> Option<Result<Credential, BackendError>> {
+        self.auth.as_ref()?.renewed(used).await
     }
 
     /// Runs a search page by page. Returns the objects and whether more matches exist than
@@ -195,11 +228,8 @@ impl DicomWeb {
     /// the one for results cut at its own maximum.
     async fn page(&self, url: Url) -> Result<(Vec<InMemDicomObject>, bool), BackendError> {
         let r = self
-            .get(url, SEARCH)
-            .timeout(self.timeout)
-            .send()
-            .await
-            .map_err(transport)?;
+            .send(|| self.get(url.clone(), SEARCH).timeout(self.timeout))
+            .await?;
         let s = r.status();
         tracing::debug!(status = %s, "search");
         if s == StatusCode::NO_CONTENT {
@@ -238,6 +268,10 @@ impl DicomWeb {
             Err(e) => Err(e),
         }
     }
+}
+
+fn authorized(r: RequestBuilder, c: &Credential) -> RequestBuilder {
+    r.header(header::AUTHORIZATION, c.value.clone())
 }
 
 fn loopback(url: &Url) -> bool {
@@ -344,7 +378,7 @@ impl Backend for DicomWeb {
             "instances",
             key.instance.as_str(),
         ]);
-        let r = self.get(url, RETRIEVE).send().await.map_err(transport)?;
+        let r = self.send(|| self.get(url.clone(), RETRIEVE)).await?;
         tracing::debug!(status = %r.status(), "retrieve");
         if !r.status().is_success() {
             return Err(status(r.status()));
