@@ -9,7 +9,9 @@ use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::{TransferSyntax, entries};
 use dicom_ul::{
-    association::{AsyncClientAssociation, Error as UlError, client::AsyncTlsStream},
+    association::{
+        AsyncAssociation, AsyncClientAssociation, Error as UlError, client::AsyncTlsStream,
+    },
     pdu::{PDataValue, PDataValueType, Pdu},
 };
 use dicomfs_core::{BackendError, Sink, Source, Uid};
@@ -172,16 +174,20 @@ impl Link {
     }
 
     /// Whether the server sent nothing that is still unread, and did not close the
-    /// connection. TLS records that were read but not yet processed count as sent.
+    /// connection. Bytes in the read buffer of the association, and TLS records that were
+    /// read but not yet processed, count as sent.
     fn idle(&mut self) -> bool {
         let quiet = match self {
-            Self::Tcp(_) => true,
-            Self::Tls(a) => a
-                .inner_stream()
-                .get_mut()
-                .1
-                .process_new_packets()
-                .is_ok_and(|s| s.plaintext_bytes_to_read() == 0 && !s.peer_has_closed()),
+            Self::Tcp(a) => a.get_mut().1.is_empty(),
+            Self::Tls(a) => {
+                let (tls, buffered) = a.get_mut();
+                buffered.is_empty()
+                    && tls
+                        .get_mut()
+                        .1
+                        .process_new_packets()
+                        .is_ok_and(|s| s.plaintext_bytes_to_read() == 0 && !s.peer_has_closed())
+            }
         };
         let mut byte = [0u8; 1];
         let mut buf = tokio::io::ReadBuf::new(&mut byte);
@@ -463,5 +469,109 @@ pub(crate) fn link(e: UlError) -> BackendError {
                 .into(),
         ),
         e => BackendError::Unavailable(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use dicom_ul::{
+        ClientAssociationOptions, ServerAssociationOptions,
+        pdu::{AbortRQSource, Pdu},
+    };
+    use dicomfs_testkit::orthanc::Pki;
+    use rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    use super::Link;
+    use crate::{Config, Dimse, Tls};
+
+    const VERIFICATION: &str = "1.2.840.10008.1.1";
+
+    fn server(pki: &Pki) -> Arc<ServerConfig> {
+        let chain = CertificateDer::pem_slice_iter(pki.server_cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("server certificate");
+        let key = PrivateKeyDer::from_pem_slice(pki.server_key.as_bytes()).expect("server key");
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("server TLS");
+        Arc::new(config)
+    }
+
+    /// An A-ABORT that rustls took from the socket, but that the association did not read,
+    /// makes the association unusable.
+    #[tokio::test]
+    async fn records_that_rustls_holds_make_a_tls_association_unusable() {
+        let pki = Pki::generate();
+        let tls = server(&pki);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let (abort, aborting) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("connection");
+            let mut a = ServerAssociationOptions::new()
+                .accept_any()
+                .with_abstract_syntax(VERIFICATION)
+                .tls_config(tls)
+                .establish_tls_async(tcp)
+                .await
+                .expect("association");
+            let _ = aborting.await;
+            a.send(&Pdu::AbortRQ {
+                source: AbortRQSource::ServiceUser,
+            })
+            .await
+            .expect("abort");
+            let _ = a.receive().await;
+        });
+        let dimse = Dimse::new(Config {
+            host: "127.0.0.1".into(),
+            port,
+            called: "ANY".into(),
+            calling: "DICOMFS".into(),
+            timeout: Duration::from_secs(5),
+            max_listing_bytes: 1 << 20,
+            keep: Duration::from_secs(5),
+            tls: Some(Tls {
+                ca: Some(pki.ca.clone().into_bytes()),
+                client_cert: None,
+            }),
+            identity: None,
+            allow_insecure: false,
+        })
+        .expect("configuration");
+        let mut ch = dimse
+            .open(ClientAssociationOptions::new().with_abstract_syntax(VERIFICATION))
+            .await
+            .expect("association");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(ch.usable(), "an association that got nothing is usable");
+
+        abort.send(()).expect("server waits");
+        let Link::Tls(a) = &mut ch.assoc else {
+            panic!("a TLS association");
+        };
+        let (tcp, conn) = a.inner_stream().get_mut();
+        let mut buf = vec![0; 1 << 16];
+        let n = loop {
+            tcp.readable().await.expect("readable");
+            match tcp.try_read(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        };
+        assert!(n > 0, "the abort arrived");
+        conn.read_tls(&mut &buf[..n]).expect("TLS records");
+        assert!(!ch.usable(), "the association holds an abort");
     }
 }

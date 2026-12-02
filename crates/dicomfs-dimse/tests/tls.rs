@@ -284,7 +284,12 @@ fn upload() -> (Vec<u8>, Item) {
 async fn a_kept_tls_association_is_reused_only_while_the_server_keeps_it() {
     let pki = pki(false);
     let (f, item) = upload();
-    for (then, associations) in [(Then::Serve, 1), (Then::Release, 2), (Then::Close, 2)] {
+    for (then, associations) in [
+        (Then::Serve, 1),
+        (Then::Release, 2),
+        (Then::Close, 2),
+        (Then::AbortWithAnswer, 2),
+    ] {
         let scp = start(
             &pki,
             Plan {

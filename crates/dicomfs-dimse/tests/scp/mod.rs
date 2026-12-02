@@ -20,7 +20,7 @@ use dicom_ul::{
     },
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 
@@ -71,6 +71,9 @@ pub(crate) enum Then {
     Close,
     /// Aborts the association at the next request.
     AbortNext,
+    /// Sends an A-ABORT in the same write as the answer to the first store, and keeps the
+    /// connection open, so that the client reads both at once.
+    AbortWithAnswer,
 }
 
 #[derive(Debug, Clone)]
@@ -292,7 +295,7 @@ async fn run<S: Stream>(mut a: AsyncServerAssociation<S>, plan: &Plan, log: &Mut
                 return;
             }
             Then::Close => return,
-            Then::Serve | Then::AbortNext => {}
+            Then::Serve | Then::AbortNext | Then::AbortWithAnswer => {}
         }
     }
 }
@@ -305,7 +308,7 @@ async fn operation<S: Stream>(
     log: &Mutex<Log>,
 ) -> bool {
     if number(&m.command, tags::COMMAND_FIELD) == 0x0001 {
-        return store(a, plan.store, m, log).await;
+        return store(a, plan, m, log).await;
     }
     log.lock().expect("lock").requests.push(m.identifier());
     let (pc, command) = (m.pc, m.command);
@@ -374,11 +377,11 @@ async fn operation<S: Stream>(
 /// Records a C-STORE request and answers it as `plan` says; false when the association ended.
 async fn store<S: Stream>(
     a: &mut AsyncServerAssociation<S>,
-    plan: Store,
+    plan: &Plan,
     m: Message,
     log: &Mutex<Log>,
 ) -> bool {
-    let (field, status) = match plan {
+    let (field, status) = match plan.store {
         Store::Status(s) => (0x8001, s),
         Store::Field(f) => (f, 0),
         Store::Abort => return false,
@@ -405,6 +408,32 @@ async fn store<S: Stream>(
         false,
         &[el(tags::AFFECTED_SOP_INSTANCE_UID, VR::UI, instance)],
     );
+    if plan.then == Then::AbortWithAnswer {
+        let mut command = Vec::new();
+        rsp.write_dataset_with_ts(&mut command, &entries::IMPLICIT_VR_LITTLE_ENDIAN.erased())
+            .expect("encode command");
+        let mut bytes = Vec::new();
+        for pdu in [
+            Pdu::PData {
+                data: vec![PDataValue {
+                    presentation_context_id: pc,
+                    value_type: PDataValueType::Command,
+                    is_last: true,
+                    data: command,
+                }],
+            },
+            Pdu::AbortRQ {
+                source: AbortRQSource::ServiceUser,
+            },
+        ] {
+            dicom_ul::write_pdu(&mut bytes, &pdu).expect("encode PDU");
+        }
+        let s = a.inner_stream();
+        let _ = s.write_all(&bytes).await;
+        let _ = s.flush().await;
+        let _ = a.receive().await;
+        return false;
+    }
     send(a, pc, &rsp, None).await;
     true
 }

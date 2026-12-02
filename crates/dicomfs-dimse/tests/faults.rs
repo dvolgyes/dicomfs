@@ -695,7 +695,7 @@ async fn a_zero_keep_time_releases_each_association_at_once() {
 #[tokio::test]
 async fn an_association_that_the_server_ended_is_not_reused() {
     let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
-    for then in [Then::Release, Then::Close] {
+    for then in [Then::Release, Then::Close, Then::AbortWithAnswer] {
         let scp = Scp::start(Plan {
             then,
             ..Plan::default()
