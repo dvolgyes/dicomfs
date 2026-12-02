@@ -14,6 +14,7 @@ dicom-dictionary-std.workspace = true
 dicom-object.workspace = true
 dicomfs-core.workspace = true
 jiff.workspace = true
+reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "time"] }
 
 [dev-dependencies]
@@ -21,3 +22,6 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true
+
+[features]
+orthanc = ["dep:reqwest"]

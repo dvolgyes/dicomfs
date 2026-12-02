@@ -10,6 +10,8 @@ mod clock;
 pub mod contract;
 mod fake;
 pub mod fixture;
+#[cfg(feature = "orthanc")]
+pub mod orthanc;
 
 pub use archive::Archive;
 pub use clock::FakeClock;

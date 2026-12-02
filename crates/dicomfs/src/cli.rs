@@ -1,10 +1,18 @@
 //! Command-line interface.
 
-use std::{ops::RangeInclusive, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    ops::RangeInclusive,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::{Args, Parser, Subcommand};
 use dicomfs::Policy;
+use dicomfs_dicomweb::{Config, Token};
 use jiff::{SignedDuration, tz::TimeZone};
+use reqwest::Url;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -39,10 +47,12 @@ pub(crate) struct MountArgs {
     #[arg(long, default_value_t = 100_000)]
     pub(crate) max_idle_inodes: usize,
     #[command(flatten)]
+    pub(crate) server: ServerArgs,
+    #[command(flatten)]
     pub(crate) cache: CacheArgs,
     /// Serves the built-in synthetic test archive.
     #[cfg(feature = "fake")]
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dicomweb_url")]
     pub(crate) fake: bool,
 }
 
@@ -81,6 +91,66 @@ impl CacheArgs {
             memory_max_item: self.memory_max_item,
         }
     }
+}
+
+/// DICOMweb service.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Server")]
+pub(crate) struct ServerArgs {
+    /// Root of the DICOMweb service, such as `https://pacs.example/dicom-web`.
+    #[arg(long)]
+    pub(crate) dicomweb_url: Option<Url>,
+    /// File that holds the bearer token. Only its owner may read it (mode 0600 or stricter).
+    /// Without this flag, the token comes from the environment variable `DICOMFS_TOKEN`.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// Limit of one search request, and of each wait for data during a retrieve.
+    #[arg(long, default_value = "30s", value_parser = duration)]
+    request_timeout: Duration,
+    /// Most bytes of one search response.
+    #[arg(long, default_value = "64MiB", value_parser = bytes)]
+    max_listing_bytes: u64,
+    /// Allows plain http to hosts other than loopback. Patient data and the token then
+    /// cross the network unencrypted.
+    #[arg(long)]
+    allow_insecure_http: bool,
+}
+
+impl ServerArgs {
+    /// The DICOMweb settings, or `None` without a URL. `env_token` is the value of
+    /// `DICOMFS_TOKEN`.
+    pub(crate) fn dicomweb(&self, env_token: Option<String>) -> Result<Option<Config>, String> {
+        let Some(url) = self.dicomweb_url.clone() else {
+            return Ok(None);
+        };
+        let token = match &self.token_file {
+            Some(p) => Some(token_file(p)?),
+            None => env_token.filter(|t| !t.trim().is_empty()),
+        };
+        Ok(Some(Config {
+            url,
+            token: token
+                .map(|t| Token::new(&t).map_err(|e| e.to_string()))
+                .transpose()?,
+            timeout: self.request_timeout,
+            max_listing_bytes: self.max_listing_bytes,
+            allow_insecure_http: self.allow_insecure_http,
+        }))
+    }
+}
+
+/// Reads a token file that only its owner can read.
+fn token_file(p: &Path) -> Result<String, String> {
+    let err = |e: std::io::Error| format!("cannot read the token file {}: {e}", p.display());
+    let m = fs::metadata(p).map_err(err)?;
+    if !m.is_file() || m.mode() & 0o077 != 0 || m.uid() != nix::unistd::getuid().as_raw() {
+        return Err(format!(
+            "the token file {} must be a regular file of yours that only you can read \
+             (chmod 600)",
+            p.display()
+        ));
+    }
+    fs::read_to_string(p).map_err(err)
 }
 
 fn bytes(s: &str) -> Result<u64, String> {
@@ -185,6 +255,68 @@ mod tests {
                 memory_max_item: 10,
             }
         );
+    }
+
+    fn server(extra: &[&str]) -> ServerArgs {
+        let args = [&["dicomfs", "mount", "/mnt"], extra].concat();
+        let Command::Mount(m) = Cli::try_parse_from(args).expect("parses").command;
+        m.server
+    }
+
+    fn secret(mode: u32) -> tempfile::NamedTempFile {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+        let mut f = tempfile::NamedTempFile::new().expect("temp file");
+        f.write_all(b"s3cret\n").expect("write");
+        fs::set_permissions(f.path(), fs::Permissions::from_mode(mode)).expect("chmod");
+        f
+    }
+
+    #[test]
+    fn the_token_comes_from_a_private_file_or_the_environment() {
+        let url = "--dicomweb-url=https://pacs.test/web";
+        assert!(
+            server(&[])
+                .dicomweb(Some("x".into()))
+                .expect("valid")
+                .is_none()
+        );
+
+        let env = server(&[url])
+            .dicomweb(Some("s3cret".into()))
+            .expect("valid");
+        assert!(env.expect("configured").token.is_some());
+        let none = server(&[url]).dicomweb(Some(" ".into())).expect("valid");
+        assert!(none.expect("configured").token.is_none());
+
+        let private = secret(0o600);
+        let flag = format!("--token-file={}", private.path().display());
+        let c = server(&[url, &flag]).dicomweb(None).expect("valid");
+        assert!(c.expect("configured").token.is_some());
+
+        let shared = secret(0o640);
+        let flag = format!("--token-file={}", shared.path().display());
+        let e = server(&[url, &flag])
+            .dicomweb(Some("x".into()))
+            .expect_err("readable");
+        assert!(e.contains("chmod 600"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn server_flags_set_the_client() {
+        let c = server(&[
+            "--dicomweb-url=http://pacs.test/web",
+            "--request-timeout=5s",
+            "--max-listing-bytes=1MiB",
+            "--allow-insecure-http",
+        ])
+        .dicomweb(None)
+        .expect("valid")
+        .expect("configured");
+        assert_eq!(c.timeout, Duration::from_secs(5));
+        assert_eq!(c.max_listing_bytes, 1 << 20);
+        assert!(c.allow_insecure_http);
+        assert!(c.token.is_none());
     }
 
     #[test]

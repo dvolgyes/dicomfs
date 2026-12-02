@@ -1,1 +1,482 @@
 //! DICOMweb (QIDO-RS, WADO-RS) backend for dicomfs.
+//!
+//! Searches send an explicit `includefield` list, because servers leave out some attributes
+//! of `includefield=all`. They page with `limit` and `offset`. The client follows no
+//! redirect and no URL that the server supplies, so the token reaches only the configured
+//! service. Errors and logs carry no URL, because query parameters can hold patient data.
+
+mod multipart;
+mod qido;
+
+use std::{fmt, net::IpAddr, time::Duration};
+
+use async_trait::async_trait;
+use dicom_dictionary_std::tags;
+use dicom_object::InMemDicomObject;
+use dicomfs_core::{
+    Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
+    Series, Sink, Study, StudyQuery, Uid, attributes,
+};
+use futures_util::StreamExt;
+use reqwest::{
+    Client, RequestBuilder, Response, StatusCode, Url,
+    header::{self, HeaderValue},
+    redirect,
+};
+use tokio::io::AsyncWriteExt;
+
+use crate::multipart::{Event, MultipartError, Parser};
+
+/// Records requested per search request.
+const PAGE: usize = 1000;
+/// Most records of one unlimited listing (series of a study, instances of a series).
+const MAX_RECORDS: usize = 1_000_000;
+const SEARCH: &str = "application/dicom+json";
+const RETRIEVE: &str = r#"multipart/related; type="application/dicom"; transfer-syntax=*"#;
+
+/// Settings of a DICOMweb service.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Service root, such as `https://pacs.example/dicom-web`.
+    pub url: Url,
+    pub token: Option<Token>,
+    /// Limit of one search request, and of each wait for data during a retrieve.
+    pub timeout: Duration,
+    /// Most bytes of one search response.
+    pub max_listing_bytes: u64,
+    /// Allows plain `http` to hosts other than the loopback interface.
+    pub allow_insecure_http: bool,
+}
+
+/// A bearer token. `Debug` hides the value.
+#[derive(Clone)]
+pub struct Token(HeaderValue);
+
+impl Token {
+    pub fn new(token: &str) -> Result<Self, ConfigError> {
+        let mut v = HeaderValue::try_from(format!("Bearer {}", token.trim()))
+            .map_err(|_| ConfigError::Token)?;
+        v.set_sensitive(true);
+        Ok(Self(v))
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(<hidden>)")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("the DICOMweb URL must use http or https")]
+    Scheme,
+    #[error("the DICOMweb URL must not contain credentials; give a token instead")]
+    Credentials,
+    #[error(
+        "plain http to a host other than loopback exposes patient data and credentials; \
+         use https, or allow insecure http explicitly"
+    )]
+    InsecureHttp,
+    #[error("the token is not a valid HTTP header value")]
+    Token,
+    #[error("cannot set up the HTTP client: {0}")]
+    Client(#[source] reqwest::Error),
+}
+
+/// A DICOMweb service.
+#[derive(Debug)]
+pub struct DicomWeb {
+    id: BackendId,
+    base: Url,
+    token: Option<Token>,
+    timeout: Duration,
+    max_listing_bytes: u64,
+    client: Client,
+}
+
+impl DicomWeb {
+    pub fn new(config: Config) -> Result<Self, ConfigError> {
+        let mut base = config.url;
+        match base.scheme() {
+            "https" => {}
+            "http" if config.allow_insecure_http || loopback(&base) => {}
+            "http" => return Err(ConfigError::InsecureHttp),
+            _ => return Err(ConfigError::Scheme),
+        }
+        if !base.username().is_empty() || base.password().is_some() {
+            return Err(ConfigError::Credentials);
+        }
+        base.set_query(None);
+        base.set_fragment(None);
+        let client = Client::builder()
+            .redirect(redirect::Policy::none())
+            .connect_timeout(config.timeout)
+            .read_timeout(config.timeout)
+            .user_agent(concat!("dicomfs/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(ConfigError::Client)?;
+        Ok(Self {
+            id: BackendId::new("dicomweb", base.as_str()),
+            base,
+            token: config.token,
+            timeout: config.timeout,
+            max_listing_bytes: config.max_listing_bytes,
+            client,
+        })
+    }
+
+    fn url(&self, segments: &[&str]) -> Url {
+        let mut u = self.base.clone();
+        if let Ok(mut path) = u.path_segments_mut() {
+            path.pop_if_empty().extend(segments);
+        }
+        u
+    }
+
+    fn get(&self, url: Url, accept: &'static str) -> RequestBuilder {
+        let r = self.client.get(url).header(header::ACCEPT, accept);
+        match &self.token {
+            Some(t) => r.header(header::AUTHORIZATION, t.0.clone()),
+            None => r,
+        }
+    }
+
+    /// Runs a search page by page. Returns the objects and whether more matches exist than
+    /// `limit`. Without a limit, more than [`MAX_RECORDS`] matches fail.
+    async fn search(
+        &self,
+        url: &Url,
+        limit: Option<usize>,
+    ) -> Result<(Vec<InMemDicomObject>, bool), BackendError> {
+        let wanted = limit.map_or(MAX_RECORDS, |l| l.saturating_add(1));
+        let mut out: Vec<InMemDicomObject> = Vec::new();
+        let mut first: Option<InMemDicomObject> = None;
+        loop {
+            let page = PAGE.min(wanted - out.len());
+            let mut u = url.clone();
+            u.query_pairs_mut()
+                .append_pair("limit", &page.to_string())
+                .append_pair("offset", &out.len().to_string());
+            let (records, more) = self.page(u).await?;
+            let n = records.len();
+            if n > 0 && records.first() == first.as_ref() {
+                return Err(BackendError::Protocol(
+                    "the server repeats search results; it ignores the offset parameter".into(),
+                ));
+            }
+            first = records.first().cloned();
+            out.extend(records);
+            if out.len() >= wanted {
+                return match limit {
+                    Some(l) => {
+                        out.truncate(l);
+                        Ok((out, true))
+                    }
+                    None => Err(BackendError::TooLarge),
+                };
+            }
+            if n == 0 || (n < page && !more) {
+                return Ok((out, false));
+            }
+        }
+    }
+
+    /// One search request. The flag tells whether the server reported a `Warning`, such as
+    /// the one for results cut at its own maximum.
+    async fn page(&self, url: Url) -> Result<(Vec<InMemDicomObject>, bool), BackendError> {
+        let r = self
+            .get(url, SEARCH)
+            .timeout(self.timeout)
+            .send()
+            .await
+            .map_err(transport)?;
+        let s = r.status();
+        tracing::debug!(status = %s, "search");
+        if s == StatusCode::NO_CONTENT {
+            return Ok((Vec::new(), false));
+        }
+        if !s.is_success() {
+            return Err(status(s));
+        }
+        let more = r.headers().contains_key(header::WARNING);
+        let body = self.body(r).await?;
+        Ok((qido::records(&body)?, more))
+    }
+
+    async fn body(&self, r: Response) -> Result<Vec<u8>, BackendError> {
+        let max = self.max_listing_bytes;
+        if r.content_length().is_some_and(|n| n > max) {
+            return Err(BackendError::TooLarge);
+        }
+        let mut out = Vec::new();
+        let mut stream = r.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(transport)?;
+            if (out.len() + chunk.len()) as u64 > max {
+                return Err(BackendError::TooLarge);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    /// A search below a study or series: an unknown parent gives an empty result.
+    async fn scoped(&self, url: &Url) -> Result<Vec<InMemDicomObject>, BackendError> {
+        match self.search(url, None).await {
+            Ok((objects, _)) => Ok(objects),
+            Err(BackendError::NotFound) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || ip.parse::<IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
+/// Maps a failed transfer. The URL is removed from the message.
+fn transport(e: reqwest::Error) -> BackendError {
+    let e = e.without_url();
+    if e.is_timeout() {
+        BackendError::Timeout
+    } else {
+        BackendError::Unavailable(e.to_string())
+    }
+}
+
+fn status(s: StatusCode) -> BackendError {
+    match s {
+        StatusCode::NOT_FOUND | StatusCode::GONE => BackendError::NotFound,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => BackendError::Unauthorized,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => BackendError::Timeout,
+        StatusCode::PAYLOAD_TOO_LARGE => BackendError::TooLarge,
+        s if s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS => {
+            BackendError::Unavailable(format!("HTTP status {s}"))
+        }
+        s => BackendError::Protocol(format!("unexpected HTTP status {s}")),
+    }
+}
+
+fn malformed(e: &MultipartError) -> BackendError {
+    BackendError::Protocol(e.to_string())
+}
+
+#[async_trait]
+impl Backend for DicomWeb {
+    fn id(&self) -> &BackendId {
+        &self.id
+    }
+
+    /// QIDO-RS has no patient level, so patients are derived from the study listing.
+    async fn patients(&self, q: &PatientQuery) -> Result<Listing<Patient>, BackendError> {
+        let studies = self.studies(&StudyQuery::all(q.limit)).await?;
+        Ok(Listing {
+            items: Patient::from_studies(&studies.items),
+            truncated: studies.truncated,
+        })
+    }
+
+    /// The server matches first; the exact conditions are checked again here, because
+    /// servers interpret wildcards in values and partial dates in their own ways.
+    async fn studies(&self, q: &StudyQuery) -> Result<Listing<Study>, BackendError> {
+        let mut url = self.url(&["studies"]);
+        qido::studies(&mut url, q);
+        let (objects, truncated) = self.search(&url, Some(q.limit)).await?;
+        let items = qido::convert(&objects, attributes::study)
+            .into_iter()
+            .filter(|s| q.uid.as_ref().is_none_or(|u| *u == s.uid))
+            .filter(|s| q.patient.as_ref().is_none_or(|p| *p == s.patient))
+            .filter(|s| q.dates.is_none_or(|r| r.matches(s.at.date.as_deref())))
+            .collect();
+        Ok(Listing { items, truncated })
+    }
+
+    async fn series(&self, study: &Uid) -> Result<Vec<Series>, BackendError> {
+        let mut url = self.url(&["studies", study.as_str(), "series"]);
+        qido::fields(&mut url, attributes::SERIES);
+        let mut objects = self.scoped(&url).await?;
+        for o in &mut objects {
+            qido::fill(o, tags::STUDY_INSTANCE_UID, study);
+        }
+        Ok(qido::convert(&objects, attributes::series))
+    }
+
+    async fn instances(&self, study: &Uid, series: &Uid) -> Result<Vec<Instance>, BackendError> {
+        let mut url = self.url(&[
+            "studies",
+            study.as_str(),
+            "series",
+            series.as_str(),
+            "instances",
+        ]);
+        qido::fields(&mut url, attributes::INSTANCE);
+        let mut objects = self.scoped(&url).await?;
+        for o in &mut objects {
+            qido::fill(o, tags::STUDY_INSTANCE_UID, study);
+            qido::fill(o, tags::SERIES_INSTANCE_UID, series);
+        }
+        Ok(qido::convert(&objects, attributes::instance))
+    }
+
+    /// WADO-RS retrieve of the original transfer syntax. The response must hold exactly one
+    /// `application/dicom` part.
+    async fn fetch(&self, key: &InstanceKey, sink: &mut Sink<'_>) -> Result<u64, BackendError> {
+        let url = self.url(&[
+            "studies",
+            key.study.as_str(),
+            "series",
+            key.series.as_str(),
+            "instances",
+            key.instance.as_str(),
+        ]);
+        let r = self.get(url, RETRIEVE).send().await.map_err(transport)?;
+        tracing::debug!(status = %r.status(), "retrieve");
+        if !r.status().is_success() {
+            return Err(status(r.status()));
+        }
+        let boundary = r
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(multipart::boundary)
+            .ok_or_else(|| {
+                BackendError::Protocol("the retrieve response is not multipart/related".into())
+            })?;
+        let mut parser = Parser::new(&boundary);
+        let (mut parts, mut size) = (0, 0u64);
+        let mut stream = r.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            parser.feed(&chunk.map_err(transport)?);
+            while let Some(event) = parser.next().map_err(|e| malformed(&e))? {
+                match event {
+                    Event::Part(headers) => {
+                        parts += 1;
+                        if parts > 1 {
+                            return Err(BackendError::Protocol(
+                                "the retrieve response holds more than one instance".into(),
+                            ));
+                        }
+                        let media = multipart::header(&headers, "content-type")
+                            .and_then(|v| v.split(';').next())
+                            .map(str::trim);
+                        if media.is_some_and(|m| !m.eq_ignore_ascii_case("application/dicom")) {
+                            return Err(BackendError::Protocol(
+                                "the retrieve response part is not application/dicom".into(),
+                            ));
+                        }
+                    }
+                    Event::Body(bytes) => {
+                        sink.write_all(&bytes).await?;
+                        size += bytes.len() as u64;
+                    }
+                    Event::End => {}
+                }
+            }
+        }
+        parser.finish().map_err(|e| malformed(&e))?;
+        if parts == 0 {
+            return Err(BackendError::Protocol(
+                "the retrieve response holds no instance".into(),
+            ));
+        }
+        sink.flush().await?;
+        Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(url: &str) -> Config {
+        Config {
+            url: Url::parse(url).expect("URL"),
+            token: None,
+            timeout: Duration::from_secs(5),
+            max_listing_bytes: 1 << 20,
+            allow_insecure_http: false,
+        }
+    }
+
+    #[test]
+    fn plain_http_is_refused_except_to_loopback_or_when_allowed() {
+        for ok in [
+            "https://pacs.test/web",
+            "http://localhost:8042/dicom-web",
+            "http://127.0.0.1/x",
+            "http://[::1]/x",
+        ] {
+            assert!(DicomWeb::new(config(ok)).is_ok(), "{ok}");
+        }
+        let remote = "http://pacs.test/web";
+        assert!(matches!(
+            DicomWeb::new(config(remote)),
+            Err(ConfigError::InsecureHttp)
+        ));
+        let allowed = Config {
+            allow_insecure_http: true,
+            ..config(remote)
+        };
+        assert!(DicomWeb::new(allowed).is_ok());
+        assert!(matches!(
+            DicomWeb::new(config("ftp://pacs.test/")),
+            Err(ConfigError::Scheme)
+        ));
+        assert!(matches!(
+            DicomWeb::new(config("https://u:p@pacs.test/")),
+            Err(ConfigError::Credentials)
+        ));
+    }
+
+    #[test]
+    fn paths_join_the_base_and_drop_its_query() {
+        let w = DicomWeb::new(config("https://pacs.test/dicom-web/?x=1#f")).expect("valid");
+        assert_eq!(
+            w.url(&["studies", "1.2"]).as_str(),
+            "https://pacs.test/dicom-web/studies/1.2"
+        );
+        assert_eq!(w.id().as_str(), "dicomweb:https://pacs.test/dicom-web/");
+    }
+
+    #[test]
+    fn tokens_are_hidden() {
+        let t = Token::new("s3cret\n").expect("valid");
+        assert!(!format!("{t:?}").contains("s3cret"));
+        assert!(Token::new("a\u{7f}b").is_err());
+        let c = Config {
+            token: Some(t),
+            ..config("https://pacs.test/")
+        };
+        let w = DicomWeb::new(c).expect("valid");
+        assert!(!format!("{w:?}").contains("s3cret"));
+    }
+
+    #[test]
+    fn statuses_map_to_backend_errors() {
+        assert!(matches!(
+            status(StatusCode::NOT_FOUND),
+            BackendError::NotFound
+        ));
+        assert!(matches!(
+            status(StatusCode::FORBIDDEN),
+            BackendError::Unauthorized
+        ));
+        assert!(matches!(
+            status(StatusCode::GATEWAY_TIMEOUT),
+            BackendError::Timeout
+        ));
+        assert!(matches!(
+            status(StatusCode::SERVICE_UNAVAILABLE),
+            BackendError::Unavailable(_)
+        ));
+        assert!(matches!(
+            status(StatusCode::IM_A_TEAPOT),
+            BackendError::Protocol(_)
+        ));
+    }
+}

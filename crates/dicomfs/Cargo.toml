@@ -14,17 +14,19 @@ fake = ["dep:dicomfs-testkit"]
 clap = { workspace = true, features = ["derive"] }
 dicomfs-cache.workspace = true
 dicomfs-core.workspace = true
+dicomfs-dicomweb.workspace = true
 dicomfs-testkit = { workspace = true, optional = true }
 dicomfs-vfs.workspace = true
 fuser.workspace = true
 jiff.workspace = true
 nix = { workspace = true, features = ["user"] }
+reqwest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "macros"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-dicomfs-testkit.workspace = true
+dicomfs-testkit = { workspace = true, features = ["orthanc"] }
 tempfile.workspace = true
 
 [lints]

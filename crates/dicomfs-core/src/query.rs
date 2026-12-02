@@ -46,4 +46,43 @@ impl DateRange {
     pub fn contains(&self, d: Date) -> bool {
         self.first <= d && d <= self.last
     }
+
+    /// Whether a DA value is a complete date (`YYYYMMDD`) inside the range. Partial and
+    /// invalid values match no range.
+    pub fn matches(&self, da: Option<&str>) -> bool {
+        da.and_then(full_date).is_some_and(|d| self.contains(d))
+    }
+}
+
+fn full_date(s: &str) -> Option<Date> {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Date::new(
+        s[..4].parse().ok()?,
+        s[4..6].parse().ok()?,
+        s[6..].parse().ok()?,
+    )
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::civil::date;
+
+    use super::*;
+
+    #[test]
+    fn only_complete_dates_match() {
+        let r = DateRange {
+            first: date(2024, 1, 1),
+            last: date(2024, 12, 31),
+        };
+        assert!(r.matches(Some("20240229")));
+        assert!(!r.matches(Some("20250101")));
+        assert!(!r.matches(Some("2024")));
+        assert!(!r.matches(Some("2024.03.01")));
+        assert!(!r.matches(Some("20240230")));
+        assert!(!r.matches(None));
+    }
 }

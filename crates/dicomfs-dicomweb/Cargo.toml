@@ -8,6 +8,26 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+dicom-core.workspace = true
+dicom-dictionary-std.workspace = true
+dicom-json.workspace = true
+dicom-object.workspace = true
+dicomfs-core.workspace = true
+jiff.workspace = true
+futures-util.workspace = true
+memchr.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+dicomfs-testkit = { workspace = true, features = ["orthanc"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

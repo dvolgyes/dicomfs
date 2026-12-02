@@ -7,6 +7,7 @@ use std::{error::Error, process::ExitCode, sync::Arc, time::SystemTime};
 use clap::Parser;
 use dicomfs::Settings;
 use dicomfs_core::{Backend, SystemClock};
+use dicomfs_dicomweb::DicomWeb;
 use dicomfs_vfs::Options;
 use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::signal::unix::{SignalKind, signal};
@@ -66,16 +67,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(feature = "fake")]
 fn backend(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+    if let Some(config) = args.server.dicomweb(std::env::var("DICOMFS_TOKEN").ok())? {
+        let b = DicomWeb::new(config)?;
+        tracing::info!(backend = %b.id(), "using DICOMweb");
+        return Ok(Arc::new(b));
+    }
+    fake(args)
+}
+
+#[cfg(feature = "fake")]
+fn fake(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
     use dicomfs_testkit::{Archive, FakeBackend};
     if args.fake {
         return Ok(Arc::new(FakeBackend::new(Archive::standard())));
     }
-    Err("no backend selected; use --fake".into())
+    Err("no backend selected; give --dicomweb-url or --fake".into())
 }
 
 #[cfg(not(feature = "fake"))]
-fn backend(_: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
-    Err("this build has no backend; build with the `fake` feature to try the test archive".into())
+fn fake(_: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+    Err("no backend selected; give --dicomweb-url".into())
 }

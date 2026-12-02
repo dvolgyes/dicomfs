@@ -5,7 +5,6 @@ use dicomfs_core::{
     Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
     Series, Sink, Study, StudyQuery, Uid,
 };
-use jiff::civil::Date;
 use tokio::io::AsyncWriteExt;
 
 use crate::Archive;
@@ -98,18 +97,6 @@ fn limited<T>(mut items: Vec<T>, limit: usize) -> Listing<T> {
     Listing { items, truncated }
 }
 
-fn full_date(s: &str) -> Option<Date> {
-    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Date::new(
-        s[..4].parse().ok()?,
-        s[4..6].parse().ok()?,
-        s[6..].parse().ok()?,
-    )
-    .ok()
-}
-
 #[async_trait]
 impl Backend for FakeBackend {
     fn id(&self) -> &BackendId {
@@ -130,14 +117,7 @@ impl Backend for FakeBackend {
             .into_iter()
             .filter(|s| q.uid.as_ref().is_none_or(|u| *u == s.uid))
             .filter(|s| q.patient.as_ref().is_none_or(|p| *p == s.patient))
-            .filter(|s| {
-                q.dates.is_none_or(|r| {
-                    s.at.date
-                        .as_deref()
-                        .and_then(full_date)
-                        .is_some_and(|d| r.contains(d))
-                })
-            })
+            .filter(|s| q.dates.is_none_or(|r| r.matches(s.at.date.as_deref())))
             .collect();
         Ok(limited(matching, q.limit))
     }
