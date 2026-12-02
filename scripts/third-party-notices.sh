@@ -51,11 +51,12 @@ rule() {
 	echo "4. musl $musl, in the static Linux builds: its COPYRIGHT file"
 	echo
 	cat licenses/musl/COPYRIGHT
-} | sed 's/\r$//; s/[[:space:]]*$//' | cat -s >"$tmp"
+} | sed 's/\r$//; s/[[:space:]]*$//' | awk '!(blank && $0 == "") { print } { blank = $0 == "" }' >"$tmp"
 
 if [ "${1-}" = --check ]; then
 	if ! cmp -s "$tmp" "$out"; then
 		echo "THIRD-PARTY-NOTICES.txt is not current; run scripts/third-party-notices.sh" >&2
+		diff -u "$out" "$tmp" >&2 || true
 		exit 1
 	fi
 else
