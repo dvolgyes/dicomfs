@@ -20,6 +20,7 @@ fn dimse(server: &Orthanc) -> Dimse {
         timeout: Duration::from_secs(30),
         max_listing_bytes: 64 << 20,
         keep: dicomfs_dimse::KEEP,
+        tls: None,
     })
     .expect("valid configuration")
 }

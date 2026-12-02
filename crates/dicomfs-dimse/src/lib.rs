@@ -5,35 +5,37 @@
 //! port. An association that completes its operation is kept for a short time and carries the
 //! next operation with the same presentation contexts (see [`KEEP`]). A C-FIND or C-GET that
 //! fails on such an association runs once more on a new one, unless it timed out or already
-//! wrote data; a C-STORE never runs twice, because its file is read only once. The connection
-//! is not encrypted, and the only identity is the AE title: use DIMSE on trusted networks
-//! only. Errors and logs carry no patient data and no PDU content.
+//! wrote data; a C-STORE never runs twice, because its file is read only once. Without
+//! [`Tls`], the connection is not encrypted, and the only identity is the AE title: use DIMSE
+//! on trusted networks only. Errors and logs carry no patient data and no PDU content.
 
 mod classes;
 mod find;
 mod get;
 mod pool;
 mod store;
+mod tls;
 mod wire;
 
 pub use pool::KEEP;
 
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, task::Poll, time::Duration};
 
 use async_trait::async_trait;
 use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
 use dicom_ul::{ClientAssociationOptions, association::Error as UlError};
 use dicomfs_core::{
-    Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
-    Series, Sink, Study, StudyQuery, Uid, attributes,
+    Backend, BackendError, BackendId, ClientCert, Instance, InstanceKey, Listing, Patient,
+    PatientQuery, Series, Sink, Study, StudyQuery, Uid, attributes,
 };
 
 use crate::{
     classes::{Classes, Counted},
     find::{Found, Level},
     pool::{Key, Pool},
-    wire::Channel,
+    tls::Connector,
+    wire::{Channel, Link},
 };
 
 /// Most records of one unlimited listing (series of a study, instances of a series).
@@ -57,6 +59,18 @@ pub struct Config {
     /// How long an association that completed its operation waits for the next one; zero
     /// releases it at once. See [`KEEP`].
     pub keep: Duration,
+    /// TLS settings; `None` connects without TLS.
+    pub tls: Option<Tls>,
+}
+
+/// TLS settings of the connection to the peer. The server certificate must hold the name of
+/// [`Config::host`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tls {
+    /// PEM certificates of authorities trusted in addition to the system roots.
+    pub ca: Option<Vec<u8>>,
+    /// Certificate that the client shows when the server asks for one.
+    pub client_cert: Option<ClientCert>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -68,6 +82,17 @@ pub enum ConfigError {
          and not only spaces"
     )]
     AeTitle(&'static str),
+    #[error("the DIMSE host is not a valid TLS server name")]
+    ServerName,
+    #[error("the CA file holds no valid PEM certificate")]
+    Ca,
+    #[error(
+        "the client certificate and key must be PEM files that hold certificates and one \
+         private key, of a type that TLS supports, and the key must match the certificate"
+    )]
+    ClientCert,
+    #[error("cannot set up TLS: {0}")]
+    Tls(String),
 }
 
 /// A DIMSE peer that supports Study Root C-FIND and C-GET, and C-STORE for uploads.
@@ -75,6 +100,7 @@ pub enum ConfigError {
 pub struct Dimse {
     id: BackendId,
     config: Config,
+    tls: Option<Connector>,
     classes: Classes,
     pool: Pool,
 }
@@ -86,7 +112,12 @@ impl Dimse {
         }
         title(&config.called, "called")?;
         title(&config.calling, "calling")?;
-        if !loopback(&config.host) {
+        let tls = config
+            .tls
+            .as_ref()
+            .map(|t| Connector::new(&config.host, t))
+            .transpose()?;
+        if tls.is_none() && !loopback(&config.host) {
             tracing::warn!(
                 "DIMSE traffic is not encrypted and the server only knows the AE title of \
                  dicomfs; use it on trusted networks only"
@@ -99,6 +130,7 @@ impl Dimse {
             ),
             pool: Pool::new(config.keep),
             config,
+            tls,
             classes: Classes::default(),
         })
     }
@@ -118,29 +150,51 @@ impl Dimse {
     }
 
     /// As [`Self::open`], but a failure of the upper layer stays unmapped; the outer error is
-    /// the overall timeout.
+    /// the overall timeout. The overall deadline is checked first: it starts before the read
+    /// timeout of the upper layer, which with TLS support reports every failed read of the
+    /// answer as `TlsNotSupported`.
     async fn associate(
         &self,
         options: ClientAssociationOptions<'_>,
     ) -> Result<Result<Channel, UlError>, BackendError> {
         let c = &self.config;
-        let assoc = options
+        let options = options
             .calling_ae_title(c.calling.as_str())
             .called_ae_title(c.called.as_str())
             .max_pdu_length(MAX_PDU)
             .connection_timeout(c.timeout)
             .read_timeout(c.timeout)
-            .write_timeout(c.timeout)
-            .establish_async((c.host.as_str(), c.port));
-        let assoc = tokio::time::timeout(c.timeout, assoc)
-            .await
-            .map_err(|_| BackendError::Timeout)?;
-        let mut assoc = match assoc {
-            Ok(a) => a,
+            .write_timeout(c.timeout);
+        let address = (c.host.as_str(), c.port);
+        let link = async {
+            match &self.tls {
+                Some(t) => options
+                    .tls_config(t.config.clone())
+                    .server_name(&t.name)
+                    .establish_tls_async(address)
+                    .await
+                    .map(|a| Link::Tls(Box::new(a))),
+                None => options
+                    .establish_async(address)
+                    .await
+                    .map(|a| Link::Tcp(Box::new(a))),
+            }
+        };
+        let mut deadline = std::pin::pin!(tokio::time::sleep(c.timeout));
+        let mut link = std::pin::pin!(link);
+        let link = std::future::poll_fn(|cx| {
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(BackendError::Timeout));
+            }
+            link.as_mut().poll(cx).map(Ok)
+        })
+        .await?;
+        let mut link = match link {
+            Ok(l) => l,
             Err(e) => return Ok(Err(e)),
         };
-        assoc.inner_stream().set_nodelay(true)?;
-        Ok(Ok(Channel::new(assoc)))
+        link.tcp().set_nodelay(true)?;
+        Ok(Ok(Channel::new(link)))
     }
 
     /// Runs one C-FIND. See [`find::run`].
@@ -371,6 +425,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             max_listing_bytes: 1 << 20,
             keep: KEEP,
+            tls: None,
         }
     }
 

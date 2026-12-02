@@ -13,9 +13,11 @@ dicom-core.workspace = true
 dicom-dictionary-std.workspace = true
 dicom-object.workspace = true
 dicom-transfer-syntax-registry.workspace = true
-dicom-ul.workspace = true
+dicom-ul = { workspace = true, features = ["async-tls"] }
 dicomfs-core.workspace = true
 jiff.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "time"] }
 tracing.workspace = true
@@ -23,6 +25,7 @@ tracing.workspace = true
 [dev-dependencies]
 dicomfs-dicomweb.workspace = true
 dicomfs-testkit = { workspace = true, features = ["orthanc"] }
+rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
 
 [lints]

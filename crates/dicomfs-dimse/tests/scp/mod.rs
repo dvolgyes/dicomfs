@@ -16,7 +16,10 @@ use dicom_ul::{
     association::AsyncServerAssociation,
     pdu::{AbortRQSource, PDataValue, PDataValueType, Pdu, PresentationContextResultReason},
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+};
 
 pub(crate) const AE_TITLE: &str = "FAKE";
 /// Size of the P-DATA fragments of data sets, so that clients must join them.
@@ -79,7 +82,14 @@ pub(crate) struct Plan {
     /// Accepts connections but never answers.
     pub(crate) silent: bool,
     pub(crate) then: Then,
+    /// Serves TLS with these settings.
+    pub(crate) tls: Option<Arc<rustls::ServerConfig>>,
 }
+
+/// A connection the server can run an association on.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 impl Default for Plan {
     fn default() -> Self {
@@ -95,6 +105,7 @@ impl Default for Plan {
             max_pdu: 16 << 10,
             silent: false,
             then: Then::Serve,
+            tls: None,
         }
     }
 }
@@ -164,18 +175,28 @@ impl Scp {
 }
 
 async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
-    let Ok(mut a) = ServerAssociationOptions::new()
+    let options = ServerAssociationOptions::new()
         .accept_called_ae_title()
         .ae_title(AE_TITLE)
         .promiscuous(true)
         .with_transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
         .max_pdu_length(plan.max_pdu)
-        .read_timeout(Duration::from_secs(5))
-        .establish_async(tcp)
-        .await
-    else {
-        return;
-    };
+        .read_timeout(Duration::from_secs(5));
+    match &plan.tls {
+        Some(t) => {
+            if let Ok(a) = options.tls_config(t.clone()).establish_tls_async(tcp).await {
+                run(a, plan, log).await;
+            }
+        }
+        None => {
+            if let Ok(a) = options.establish_async(tcp).await {
+                run(a, plan, log).await;
+            }
+        }
+    }
+}
+
+async fn run<S: Stream>(mut a: AsyncServerAssociation<S>, plan: &Plan, log: &Mutex<Log>) {
     log.lock().expect("lock").associations += 1;
     let mut served = false;
     loop {
@@ -221,8 +242,8 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
 }
 
 /// Answers one request as `plan` says; false when the association ended.
-async fn operation(
-    a: &mut AsyncServerAssociation<TcpStream>,
+async fn operation<S: Stream>(
+    a: &mut AsyncServerAssociation<S>,
     plan: &Plan,
     m: Message,
     log: &Mutex<Log>,
@@ -295,8 +316,8 @@ async fn operation(
 }
 
 /// Records a C-STORE request and answers it as `plan` says; false when the association ended.
-async fn store(
-    a: &mut AsyncServerAssociation<TcpStream>,
+async fn store<S: Stream>(
+    a: &mut AsyncServerAssociation<S>,
     plan: Store,
     m: Message,
     log: &Mutex<Log>,
@@ -333,7 +354,7 @@ async fn store(
 }
 
 /// The accepted presentation context for the storage `class`.
-fn storage(a: &AsyncServerAssociation<TcpStream>, class: &str) -> Option<u8> {
+fn storage<S>(a: &AsyncServerAssociation<S>, class: &str) -> Option<u8> {
     a.presentation_contexts()
         .iter()
         .find(|c| {
@@ -395,7 +416,10 @@ impl Message {
 
 /// Receives one message: the context, the command set and the data set (empty without one).
 /// A release request is answered and ends the association.
-async fn request(a: &mut AsyncServerAssociation<TcpStream>, log: &Mutex<Log>) -> Option<Message> {
+async fn request<S: Stream>(
+    a: &mut AsyncServerAssociation<S>,
+    log: &Mutex<Log>,
+) -> Option<Message> {
     let (mut command, mut data, mut pc) = (Vec::new(), Vec::new(), 0);
     let mut fragments = Vec::new();
     let mut command_done = false;
@@ -442,8 +466,8 @@ async fn request(a: &mut AsyncServerAssociation<TcpStream>, log: &Mutex<Log>) ->
     }
 }
 
-async fn send(
-    a: &mut AsyncServerAssociation<TcpStream>,
+async fn send<S: Stream>(
+    a: &mut AsyncServerAssociation<S>,
     pc: u8,
     command: &InMemDicomObject,
     data: Option<&InMemDicomObject>,

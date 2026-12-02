@@ -31,8 +31,8 @@ The mounted tree and the optional disk cache contain protected health informatio
   Put it on an encrypted volume, or do not use it.
 - Plain `http` is refused for hosts other than the loopback interface, because patient data and the credentials would cross the network unencrypted.
   `--allow-insecure-http` removes this protection.
-- DIMSE has no encryption, and the peer knows dicomfs only by its AE title.
-  Use DIMSE on trusted networks only; dicomfs logs a warning for a host other than loopback.
+- Without `--dimse-tls`, DIMSE has no encryption, and the peer knows dicomfs only by its AE title.
+  Use plain DIMSE on trusted networks only; dicomfs logs a warning for a host other than loopback.
 - dicomfs does not log patient names or IDs.
   Error messages leave out the request URL, because its query can hold patient data.
   The startup log shows the service root URL.
@@ -85,6 +85,7 @@ A server can also ask for a client certificate.
 The key file must be a regular file of yours that only you can read (`chmod 600`); no other user may write to the certificate file.
 dicomfs checks at the start that the key matches the certificate.
 A client certificate can go together with a token or a password.
+With `--dimse-tls`, `--ca-file`, `--client-cert` and `--client-key` apply to the DIMSE peer in the same way.
 
 ### Static binary
 
@@ -119,6 +120,14 @@ target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 104 -
   So its bytes can differ from the bytes of the stored file.
 - With both `--dicomweb-url` and `--dimse-host`, dicomfs uses DICOMweb and logs that the DIMSE settings are unused.
 - For `--upload`, the peer must accept C-STORE from the AE title of dicomfs.
+- `--dimse-tls` connects with TLS (DICOM TLS, PS3.15 Annex B), often on port 2762.
+  The certificate of the peer must hold the name of `--dimse-host` and come from a system root or from `--ca-file`.
+  For a peer that asks for a client certificate, give `--client-cert` and `--client-key`.
+
+```sh
+target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 2762 --called-ae PACS \
+    --dimse-tls --ca-file ~/pacs-ca.pem
+```
 
 ## Layout
 
@@ -283,14 +292,15 @@ It is off by default.
 | `--username USER` | none | User name for HTTP Basic authentication; excludes `--token-file` |
 | `--password-file FILE` | `DICOMFS_PASSWORD` | File that holds the password of `--username` (mode 0600) |
 | `--token-command "PROGRAM ARGS"` | none | Program that prints a bearer token; DICOMweb only |
-| `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots; only you or root may write to the file |
-| `--client-cert FILE` | none | PEM client certificate and the certificates that sign it, for servers that ask for one; needs `--client-key`; DICOMweb only |
+| `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots, for DICOMweb or `--dimse-tls`; only you or root may write to the file |
+| `--client-cert FILE` | none | PEM client certificate and the certificates that sign it, for servers that ask for one; needs `--client-key`; for DICOMweb or `--dimse-tls` |
 | `--client-key FILE` | none | PEM private key of `--client-cert` (mode 0600) |
 | `--request-timeout TIME` | 30s | Limit of one search (DIMSE: of each wait for a message), of each wait for data during a retrieve, and of each wait during a store |
 | `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response (DIMSE: of all matches of one C-FIND) |
 | `--allow-insecure-http` | off | Allows plain http to hosts other than loopback |
 | `--dimse-host HOST` | none | Host of the DIMSE peer; needs `--called-ae` |
 | `--dimse-port PORT` | 104 | Port of the DIMSE peer |
+| `--dimse-tls` | off | TLS to the DIMSE peer, with a check of its certificate |
 | `--called-ae TITLE` | none | AE title of the DIMSE peer |
 | `--calling-ae TITLE` | DICOMFS | AE title of dicomfs |
 | `--listing-limit N` | 5000 | Most records one listing shows |
@@ -333,7 +343,6 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
   A damaged length field in an instance can make dicom-rs reserve up to 4 GiB before it fails.
   dicomfs logs the error text of dicom-rs for such an instance as it is.
 - DIMSE: dicomfs uses the Study Root model only, and retrieves with C-GET only (no C-MOVE).
-  It has no TLS.
   When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
   An association that completes its operation waits 10 ms for the next operation with the same presentation contexts, so the files of one copy share an association.
   A listing or retrieve that fails on a waiting association runs once more on a new one, unless it timed out or already gave data.

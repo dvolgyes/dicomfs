@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use dicomfs::{DiskOptions, Policy, Uploading};
 use dicomfs_core::{ClientCert, Upload};
 use dicomfs_dicomweb::{Auth, Config};
@@ -256,18 +256,26 @@ impl YamlArgs {
 
 /// DICOMweb service or DIMSE peer. With both, dicomfs uses DICOMweb.
 #[derive(Debug, Args)]
-#[command(next_help_heading = "Server")]
+#[command(
+    next_help_heading = "Server",
+    group(ArgGroup::new("tls").multiple(true).args(["dicomweb_url", "dimse_tls"]))
+)]
 pub(crate) struct ServerArgs {
     /// Root of the DICOMweb service, such as `https://pacs.example/dicom-web`.
     #[arg(long)]
     pub(crate) dicomweb_url: Option<Url>,
-    /// Host of the DIMSE peer, which must offer Study Root C-FIND and C-GET. DIMSE traffic
-    /// is not encrypted: use it on trusted networks only.
+    /// Host of the DIMSE peer, which must offer Study Root C-FIND and C-GET. Without
+    /// `--dimse-tls`, DIMSE traffic is not encrypted: use it on trusted networks only.
     #[arg(long, requires = "called_ae")]
     pub(crate) dimse_host: Option<String>,
     /// Port of the DIMSE peer.
     #[arg(long, default_value_t = 104)]
     dimse_port: u16,
+    /// Connects to the DIMSE peer with TLS (DICOM TLS, often on port 2762). The certificate
+    /// of the peer must hold the name of `--dimse-host` and come from a system root or from
+    /// `--ca-file`.
+    #[arg(long, requires = "dimse_host")]
+    dimse_tls: bool,
     /// AE title of the DIMSE peer.
     #[arg(long)]
     called_ae: Option<String>,
@@ -297,13 +305,14 @@ pub(crate) struct ServerArgs {
     /// its end is ignored. Only its owner may read it (mode 0600 or stricter).
     #[arg(long, requires = "username", conflicts_with = "token_file")]
     password_file: Option<PathBuf>,
-    /// PEM file of certificate authorities to trust in addition to the system roots. Only
-    /// you or root may write to it.
-    #[arg(long)]
+    /// PEM file of certificate authorities to trust in addition to the system roots, for
+    /// DICOMweb or `--dimse-tls`. Only you or root may write to it.
+    #[arg(long, requires = "tls")]
     ca_file: Option<PathBuf>,
     /// PEM file with the certificate that dicomfs shows to a server that asks for one, and
-    /// the certificates that sign it. Only you or root may write to it.
-    #[arg(long, requires_all = ["client_key", "dicomweb_url"])]
+    /// the certificates that sign it, for DICOMweb or `--dimse-tls`. Only you or root may
+    /// write to it.
+    #[arg(long, requires_all = ["client_key", "tls"])]
     client_cert: Option<PathBuf>,
     /// PEM file with the private key of `--client-cert`. Only its owner may read it (mode
     /// 0600 or stricter).
@@ -335,13 +344,16 @@ impl ServerArgs {
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
             allow_insecure_http: self.allow_insecure_http,
-            ca: self
-                .ca_file
-                .as_deref()
-                .map(|p| public_file(p, "CA file"))
-                .transpose()?,
+            ca: self.ca()?,
             client_cert: self.client_cert()?,
         }))
+    }
+
+    fn ca(&self) -> Result<Option<Vec<u8>>, String> {
+        self.ca_file
+            .as_deref()
+            .map(|p| public_file(p, "CA file"))
+            .transpose()
     }
 
     fn client_cert(&self) -> Result<Option<ClientCert>, String> {
@@ -381,16 +393,28 @@ impl ServerArgs {
     }
 
     /// The DIMSE settings, or `None` without a host.
-    pub(crate) fn dimse(&self) -> Option<dicomfs_dimse::Config> {
-        Some(dicomfs_dimse::Config {
-            host: self.dimse_host.clone()?,
+    pub(crate) fn dimse(&self) -> Result<Option<dicomfs_dimse::Config>, String> {
+        let Some(host) = self.dimse_host.clone() else {
+            return Ok(None);
+        };
+        let tls = if self.dimse_tls {
+            Some(dicomfs_dimse::Tls {
+                ca: self.ca()?,
+                client_cert: self.client_cert()?,
+            })
+        } else {
+            None
+        };
+        Ok(Some(dicomfs_dimse::Config {
+            host,
             port: self.dimse_port,
             called: self.called_ae.clone().unwrap_or_default(),
             calling: self.calling_ae.clone(),
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
             keep: dicomfs_dimse::KEEP,
-        })
+            tls,
+        }))
     }
 }
 
@@ -911,11 +935,58 @@ mod tests {
                 "--client-cert=/c",
                 "--client-key=/k",
             ],
+            &["--dimse-host=pacs.test", "--called-ae=PACS", "--ca-file=/c"],
+            &["--ca-file=/c"],
+            &["--dimse-tls"],
         ] {
             let mut all = vec!["dicomfs", "mount", "/m"];
             all.extend_from_slice(args);
             assert!(Cli::try_parse_from(all).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn dimse_tls_reads_the_certificate_files() {
+        let peer = ["--dimse-host=pacs.test", "--called-ae=PACS"];
+        let c = server(&peer).dimse().expect("valid").expect("configured");
+        assert_eq!(c.tls, None);
+
+        let ca = secret(0o644);
+        let ca_flag = format!("--ca-file={}", ca.path().display());
+        let cert = secret(0o644);
+        let cert_flag = format!("--client-cert={}", cert.path().display());
+        let key = secret(0o600);
+        let key_flag = format!("--client-key={}", key.path().display());
+        let tls = server(&[
+            peer[0],
+            peer[1],
+            "--dimse-tls",
+            &ca_flag,
+            &cert_flag,
+            &key_flag,
+        ])
+        .dimse()
+        .expect("valid")
+        .expect("configured")
+        .tls;
+        let want = dicomfs_dimse::Tls {
+            ca: Some(b"s3cret\n".to_vec()),
+            client_cert: Some(ClientCert::new(b"s3cret\n".to_vec(), b"s3cret\n".to_vec())),
+        };
+        assert_eq!(tls, Some(want));
+        let tls = server(&[peer[0], peer[1], "--dimse-tls"])
+            .dimse()
+            .expect("valid")
+            .expect("configured")
+            .tls;
+        assert_eq!(tls, Some(dicomfs_dimse::Tls::default()));
+
+        let shared = secret(0o640);
+        let flag = format!("--client-key={}", shared.path().display());
+        let e = server(&[peer[0], peer[1], "--dimse-tls", &cert_flag, &flag])
+            .dimse()
+            .expect_err("readable key");
+        assert!(e.contains("client key") && e.contains("chmod 600"), "{e}");
     }
 
     #[test]
@@ -937,9 +1008,10 @@ mod tests {
 
     #[test]
     fn dimse_flags_set_the_peer() {
-        assert!(server(&[]).dimse().is_none());
+        assert_eq!(server(&[]).dimse().map(|c| c.is_none()), Ok(true));
         let c = server(&["--dimse-host=pacs.test", "--called-ae=PACS"])
             .dimse()
+            .expect("valid")
             .expect("configured");
         assert_eq!(
             (
@@ -959,6 +1031,7 @@ mod tests {
             "--max-listing-bytes=1MiB",
         ])
         .dimse()
+        .expect("valid")
         .expect("configured");
         assert_eq!((c.port, c.calling.as_str()), (11112, "ME"));
         assert_eq!(

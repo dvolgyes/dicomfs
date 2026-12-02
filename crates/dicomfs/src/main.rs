@@ -106,17 +106,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 type Server = (Arc<dyn Backend>, Arc<dyn Upload>);
 
 fn backend(args: &MountArgs, rt: &Runtime) -> Result<Server, Box<dyn Error>> {
-    let dimse = args.server.dimse();
     if let Some(config) = args.server.dicomweb(&Env::read())? {
         let b = Arc::new(DicomWeb::new(config)?);
         rt.block_on(b.prepare())?;
-        if dimse.is_some() {
+        if args.server.dimse_host.is_some() {
             tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");
         }
         tracing::info!(backend = %b.id(), "using DICOMweb");
         return Ok((b.clone(), b));
     }
-    if let Some(config) = dimse {
+    if let Some(config) = args.server.dimse()? {
         let b = Arc::new(Dimse::new(config)?);
         tracing::info!(backend = %b.id(), "using DIMSE");
         return Ok((b.clone(), b));

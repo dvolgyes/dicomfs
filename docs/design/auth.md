@@ -32,6 +32,7 @@ The user chose all four additions on 2026-12-02.
 
 - A user name, a token file and a token command exclude each other.
 - `--password-file` needs `--username`.
+- `--ca-file` and `--client-cert` need a TLS connection: `--dicomweb-url` or `--dimse-tls`.
 - A flag has priority over an environment variable.
   `DICOMFS_TOKEN` applies only without `--username`, `--token-file` and `--token-command`.
   `DICOMFS_PASSWORD` applies only with `--username` and without `--password-file`.

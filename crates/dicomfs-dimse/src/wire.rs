@@ -9,7 +9,7 @@ use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::{TransferSyntax, entries};
 use dicom_ul::{
-    association::{AsyncClientAssociation, Error as UlError},
+    association::{AsyncClientAssociation, Error as UlError, client::AsyncTlsStream},
     pdu::{PDataValue, PDataValueType, Pdu},
 };
 use dicomfs_core::{BackendError, Sink, Source, Uid};
@@ -147,9 +147,52 @@ pub(crate) fn syntax(uid: &str) -> Result<TransferSyntax, BackendError> {
     }
 }
 
+/// An association over TCP, or over TLS on TCP.
+pub(crate) enum Link {
+    Tcp(Box<AsyncClientAssociation<TcpStream>>),
+    Tls(Box<AsyncClientAssociation<AsyncTlsStream>>),
+}
+
+/// Evaluates `$e` with `$a` bound to the association of `$link`, of either kind.
+macro_rules! on {
+    ($link:expr, $a:ident => $e:expr) => {
+        match $link {
+            Link::Tcp($a) => $e,
+            Link::Tls($a) => $e,
+        }
+    };
+}
+
+impl Link {
+    pub(crate) fn tcp(&mut self) -> &mut TcpStream {
+        match self {
+            Self::Tcp(a) => a.inner_stream(),
+            Self::Tls(a) => a.inner_stream().get_mut().0,
+        }
+    }
+
+    /// Whether the server sent nothing that is still unread, and did not close the
+    /// connection. TLS records that were read but not yet processed count as sent.
+    fn idle(&mut self) -> bool {
+        let quiet = match self {
+            Self::Tcp(_) => true,
+            Self::Tls(a) => a
+                .inner_stream()
+                .get_mut()
+                .1
+                .process_new_packets()
+                .is_ok_and(|s| s.plaintext_bytes_to_read() == 0 && !s.peer_has_closed()),
+        };
+        let mut byte = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut byte);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        quiet && self.tcp().poll_peek(&mut cx, &mut buf).is_pending()
+    }
+}
+
 /// An established association with a queue of received P-DATA fragments.
 pub(crate) struct Channel {
-    assoc: AsyncClientAssociation<TcpStream>,
+    assoc: Link,
     queue: VecDeque<PDataValue>,
     /// Message ID of the last request.
     last: u16,
@@ -164,7 +207,7 @@ impl std::fmt::Debug for Channel {
 }
 
 impl Channel {
-    pub(crate) fn new(assoc: AsyncClientAssociation<TcpStream>) -> Self {
+    pub(crate) fn new(assoc: Link) -> Self {
         Self {
             assoc,
             queue: VecDeque::new(),
@@ -181,21 +224,12 @@ impl Channel {
     /// Whether the association can carry another operation: nothing is pending, and the
     /// server neither closed the connection nor sent anything since the last operation.
     pub(crate) fn usable(&mut self) -> bool {
-        let mut byte = [0u8; 1];
-        let mut buf = tokio::io::ReadBuf::new(&mut byte);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        self.queue.is_empty()
-            && self
-                .assoc
-                .inner_stream()
-                .poll_peek(&mut cx, &mut buf)
-                .is_pending()
+        self.queue.is_empty() && self.assoc.idle()
     }
 
     /// The accepted presentation context for `abstract_syntax`, and its transfer syntax.
     pub(crate) fn context(&self, abstract_syntax: &str) -> Option<(u8, &str)> {
-        self.assoc
-            .presentation_contexts()
+        on!(&self.assoc, a => a.presentation_contexts())
             .iter()
             .find(|c| c.abstract_syntax.trim_end_matches('\0') == abstract_syntax)
             .map(|c| (c.id, c.transfer_syntax.as_str()))
@@ -203,8 +237,7 @@ impl Channel {
 
     /// The transfer syntax of an accepted presentation context.
     pub(crate) fn syntax_of(&self, pc: u8) -> Result<&str, BackendError> {
-        self.assoc
-            .presentation_contexts()
+        on!(&self.assoc, a => a.presentation_contexts())
             .iter()
             .find(|c| c.id == pc)
             .map(|c| c.transfer_syntax.trim_end_matches('\0'))
@@ -235,10 +268,8 @@ impl Channel {
                 data,
             });
         }
-        self.assoc
-            .send(&Pdu::PData { data: values })
-            .await
-            .map_err(link)
+        let pdu = Pdu::PData { data: values };
+        on!(&mut self.assoc, a => a.send(&pdu).await).map_err(link)
     }
 
     /// Sends `len` bytes of `data` as the data set of the message on `pc`, one fragment per
@@ -250,9 +281,7 @@ impl Channel {
         len: u64,
         limit: u32,
     ) -> Result<(), BackendError> {
-        let size = self
-            .assoc
-            .acceptor_max_pdu_length()
+        let size = on!(&self.assoc, a => a.acceptor_max_pdu_length())
             .min(limit)
             .checked_sub(PDV_HEADER)
             .filter(|s| *s > 0)
@@ -269,10 +298,8 @@ impl Channel {
                 is_last: left == 0,
                 data: buf,
             };
-            self.assoc
-                .send(&Pdu::PData { data: vec![value] })
-                .await
-                .map_err(link)?;
+            let pdu = Pdu::PData { data: vec![value] };
+            on!(&mut self.assoc, a => a.send(&pdu).await).map_err(link)?;
             if left == 0 {
                 return Ok(());
             }
@@ -284,7 +311,7 @@ impl Channel {
             if let Some(v) = self.queue.pop_front() {
                 return Ok(v);
             }
-            match self.assoc.receive().await.map_err(link)? {
+            match on!(&mut self.assoc, a => a.receive().await).map_err(link)? {
                 Pdu::PData { data } => self.queue.extend(data),
                 Pdu::AbortRQ { .. } => {
                     return Err(BackendError::Unavailable(
@@ -383,9 +410,9 @@ impl Channel {
     /// of the release are logged only, because the operation already succeeded.
     pub(crate) async fn close(self, complete: bool) {
         let r = if complete {
-            self.assoc.release().await
+            on!(self.assoc, a => a.release().await)
         } else {
-            self.assoc.abort().await
+            on!(self.assoc, a => a.abort().await)
         };
         if let Err(e) = r {
             tracing::debug!(error = %link(e), "association end");
@@ -430,6 +457,11 @@ pub(crate) fn link(e: UlError) -> BackendError {
         UlError::ReceivePdu { .. } => {
             BackendError::Protocol("the server sent a malformed or too large PDU".into())
         }
+        UlError::TlsNotSupported => BackendError::Unavailable(
+            "the server gave no valid answer to the association request; a server that \
+             expects TLS gives this error"
+                .into(),
+        ),
         e => BackendError::Unavailable(e.to_string()),
     }
 }

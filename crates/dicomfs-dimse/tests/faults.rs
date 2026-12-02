@@ -29,6 +29,7 @@ fn config(scp: &Scp, called: &str, timeout: Duration, max_listing_bytes: u64) ->
         timeout,
         max_listing_bytes,
         keep: Duration::from_secs(5),
+        tls: None,
     }
 }
 
@@ -135,6 +136,7 @@ async fn a_closed_port_is_unavailable() {
         timeout: Duration::from_secs(5),
         max_listing_bytes: 1 << 20,
         keep: dicomfs_dimse::KEEP,
+        tls: None,
     })
     .expect("valid configuration");
     let err = b.series(&uid(STUDY)).await.expect_err("refused");
