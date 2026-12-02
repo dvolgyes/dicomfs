@@ -299,3 +299,7 @@ cargo nextest run --workspace --all-features
   One set of files must fit in the memory cache (512 MiB, about 800 files), else the second `cp -r` also downloads files from the server.
   Orthanc keeps all uploaded files in RAM, about 6.2 GiB with the defaults, so that its disk writes do not disturb the measurement.
 - The mount tests need `/dev/fuse`.
+
+## License
+
+BSD 3-Clause; see [LICENSE](LICENSE).
