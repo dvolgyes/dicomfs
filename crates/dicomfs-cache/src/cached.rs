@@ -17,6 +17,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{
     activity::{Activity, Class, Scope, print},
+    disk::{Disk, Meta},
     policy::Policy,
     store::{Entry, Key, Store, Value},
 };
@@ -29,6 +30,7 @@ pub struct CachedBackend {
     policy: Policy,
     store: Store,
     activity: Mutex<Activity>,
+    disk: Option<Arc<Disk>>,
 }
 
 /// A listing type the store holds.
@@ -67,10 +69,19 @@ impl CachedBackend {
             clock,
             policy,
             activity: Mutex::default(),
+            disk: None,
         }
     }
 
-    /// Answers `key` from memory while valid, otherwise from `load`, one request at a time.
+    /// Adds a disk tier. Content and the listings of quiet scopes then outlive the mount.
+    #[must_use]
+    pub fn with_disk(mut self, disk: Disk) -> Self {
+        self.disk = Some(Arc::new(disk));
+        self
+    }
+
+    /// Answers `key` from memory or disk while valid, otherwise from `load`, one request at
+    /// a time.
     async fn load<T: Answer>(
         &self,
         key: Key,
@@ -83,12 +94,133 @@ impl CachedBackend {
         if let Some(a) = self.fresh(&key).and_then(T::unwrap) {
             return Ok((*a).clone());
         }
+        self.recall(&key).await;
+        if let Some(a) = self.fresh(&key).and_then(T::unwrap) {
+            return Ok((*a).clone());
+        }
         let a = Arc::new(load.await?);
         let value = T::wrap(Arc::clone(&a));
         let at = self.clock.now();
         let version = self.observe(&key, &value, at);
-        self.store.put(key, Entry { value, at, version });
+        self.store.put(
+            key.clone(),
+            Entry {
+                value: value.clone(),
+                at,
+                version,
+            },
+        );
+        if let Class::Scoped(s) = key.class() {
+            let quiet = {
+                let a = self.activity();
+                a.quiet(&s, self.policy.quiet_window, at)
+                    .then(|| a.snapshot(&s))
+                    .flatten()
+            };
+            if let Some(snapshot) = quiet {
+                let meta = Meta {
+                    at,
+                    version: 0,
+                    scope: Some(snapshot),
+                };
+                self.keep(key, meta, value).await;
+            }
+        }
         Ok(Arc::unwrap_or_clone(a))
+    }
+
+    /// Moves the disk listing of a scoped `key` into memory, with the activity record kept
+    /// with it, when it agrees with what this run has seen. Its validity is then decided as
+    /// for any stored answer.
+    async fn recall(&self, key: &Key) {
+        let Class::Scoped(s) = key.class() else {
+            return;
+        };
+        let Some((meta, bytes)) = self.shelf(key).await else {
+            return;
+        };
+        let (Some(snapshot), Some(value)) = (meta.scope, Value::decode(key, bytes)) else {
+            self.discard(key).await;
+            return;
+        };
+        let now = self.clock.now();
+        if !self.activity().recall(&s, &snapshot, now) {
+            return;
+        }
+        let version = self.observe(key, &value, now);
+        let at = meta.at;
+        self.store.put(key.clone(), Entry { value, at, version });
+    }
+
+    /// Writes the content of `key` from disk to `sink` and keeps it in memory, if disk
+    /// holds it, within the disk validity and under the current instance record.
+    async fn unshelve(&self, key: &Key, sink: &mut Sink<'_>) -> Result<Option<u64>, BackendError> {
+        let Some(disk) = &self.disk else {
+            return Ok(None);
+        };
+        let Some((meta, bytes)) = self.shelf(key).await else {
+            return Ok(None);
+        };
+        let age = self.clock.now().duration_since(meta.at).unwrap_or_default();
+        let record = match key {
+            Key::Content(k) => self.record(k),
+            _ => 0,
+        };
+        let stale = record != 0 && meta.version != 0 && record != meta.version;
+        if age >= disk.blob_ttl() || stale {
+            self.discard(key).await;
+            return Ok(None);
+        }
+        sink.write_all(&bytes).await?;
+        sink.flush().await?;
+        let n = bytes.len() as u64;
+        let entry = Entry {
+            value: Value::Content(bytes.into()),
+            at: meta.at,
+            version: meta.version,
+        };
+        self.store.put(key.clone(), entry);
+        Ok(Some(n))
+    }
+
+    /// The disk entry of `key`, if a disk tier holds a valid one.
+    async fn shelf(&self, key: &Key) -> Option<(Meta, Vec<u8>)> {
+        let disk = Arc::clone(self.disk.as_ref()?);
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || disk.get(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Writes `value` to the disk tier, if there is one. A failure costs only the copy.
+    async fn keep(&self, key: Key, meta: Meta, value: Value) {
+        let Some(disk) = self.disk.clone() else {
+            return;
+        };
+        let write = move || {
+            let encoded;
+            let payload = match &value {
+                Value::Content(c) => &c[..],
+                v => {
+                    encoded = v.encode().ok_or_else(|| io::Error::other("unencodable"))?;
+                    &encoded[..]
+                }
+            };
+            disk.put(&key, meta, payload)
+        };
+        match tokio::task::spawn_blocking(write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "cannot write to the disk cache"),
+            Err(e) => tracing::warn!(error = %e, "disk cache write task failed"),
+        }
+    }
+
+    async fn discard(&self, key: &Key) {
+        if let Some(disk) = self.disk.clone() {
+            let key = key.clone();
+            let _ = tokio::task::spawn_blocking(move || disk.remove(&key)).await;
+        }
     }
 
     /// The stored answer of `key`, if it is still valid now.
@@ -225,6 +357,9 @@ impl Backend for CachedBackend {
         if let Some(n) = self.copy(&k, sink).await? {
             return Ok(n);
         }
+        if let Some(n) = self.unshelve(&k, sink).await? {
+            return Ok(n);
+        }
         let mut tee = Tee {
             sink,
             copy: Some(Vec::new()),
@@ -232,12 +367,19 @@ impl Backend for CachedBackend {
         };
         let n = self.inner.fetch(key, &mut tee).await?;
         if let Some(c) = tee.copy {
-            let entry = Entry {
-                value: Value::Content(c.into()),
+            let value = Value::Content(c.into());
+            let meta = Meta {
                 at: self.clock.now(),
                 version: self.record(key),
+                scope: None,
             };
-            self.store.put(k, entry);
+            let entry = Entry {
+                value: value.clone(),
+                at: meta.at,
+                version: meta.version,
+            };
+            self.store.put(k.clone(), entry);
+            self.keep(k, meta, value).await;
         }
         Ok(n)
     }
@@ -280,7 +422,7 @@ impl AsyncWrite for Tee<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{path::Path, time::Duration};
 
     use dicom_core::{DataElement, PrimitiveValue, VR};
     use dicom_dictionary_std::tags;
@@ -290,7 +432,7 @@ mod tests {
     use tokio::task::JoinSet;
 
     use super::*;
-    use crate::store::OVERHEAD;
+    use crate::{DiskOptions, store::OVERHEAD};
 
     const MINUTE: Duration = Duration::from_mins(1);
     const HOUR: Duration = Duration::from_hours(1);
@@ -595,5 +737,148 @@ mod tests {
         assert_eq!(r.fetch(changed).await, new);
         r.fetch(same).await;
         assert_eq!(r.fake.calls(Op::Fetch), 3);
+    }
+
+    const DAY: Duration = Duration::from_hours(24);
+
+    impl Rig {
+        /// Replaces the cache by a new one with a disk tier in `root`, over the same server
+        /// and clock, as a remount does.
+        fn remount(&mut self, root: &Path) {
+            let o = DiskOptions {
+                dir: root.join("cache"),
+                max: 1 << 30,
+                blob_ttl: DAY * 30,
+            };
+            let disk = Disk::open(&o, self.fake.id()).expect("private root");
+            let inner: Arc<dyn Backend> = self.fake.clone();
+            let cache = CachedBackend::new(inner, Policy::default(), self.clock.clone());
+            self.cache = Arc::new(cache.with_disk(disk));
+        }
+    }
+
+    /// The entry files below `dir`.
+    fn stored(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).expect("read_dir") {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                out.extend(stored(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    fn disk_rig() -> (Rig, tempfile::TempDir) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut r = rig(Policy::default());
+        r.remount(root.path());
+        (r, root)
+    }
+
+    #[tokio::test]
+    async fn a_remount_serves_content_and_quiet_listings_from_disk() {
+        let (mut r, root) = disk_rig();
+        let key = r.instances().await[0].key.clone();
+        let content = r.fetch(&key).await;
+        r.wait(HOUR);
+        let listed = r.instances().await;
+        r.remount(root.path());
+        assert_eq!(r.instances().await, listed);
+        assert_eq!(r.fetch(&key).await, content);
+        assert_eq!(r.fake.calls(Op::Instances), 2);
+        assert_eq!(r.fake.calls(Op::Fetch), 1);
+        r.wait(HOUR);
+        r.instances().await;
+        assert_eq!(
+            r.fake.calls(Op::Instances),
+            3,
+            "the quiet TTL runs from the original answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_and_global_listings_stay_off_disk() {
+        let (mut r, root) = disk_rig();
+        r.instances().await;
+        r.cache
+            .studies(&StudyQuery::all(100))
+            .await
+            .expect("studies");
+        r.cache
+            .patients(&PatientQuery { limit: 100 })
+            .await
+            .expect("patients");
+        assert_eq!(stored(root.path()).len(), 0);
+        r.remount(root.path());
+        r.instances().await;
+        r.cache
+            .studies(&StudyQuery::all(100))
+            .await
+            .expect("studies");
+        assert_eq!(r.fake.calls(Op::Instances), 2);
+        assert_eq!(r.fake.calls(Op::Studies), 2);
+    }
+
+    #[tokio::test]
+    async fn a_changed_count_after_a_remount_makes_the_disk_listing_stale() {
+        let (mut r, root) = disk_rig();
+        r.series().await;
+        let before = r.instances().await;
+        r.wait(HOUR);
+        r.instances().await;
+        r.delete_one();
+        r.remount(root.path());
+        r.series().await;
+        let after = r.instances().await;
+        assert_eq!(r.fake.calls(Op::Instances), 3);
+        assert_eq!(after.len() + 1, before.len());
+    }
+
+    #[tokio::test]
+    async fn disk_content_expires_after_the_blob_ttl() {
+        let (mut r, root) = disk_rig();
+        let key = Archive::standard().keys().remove(0);
+        r.fetch(&key).await;
+        r.wait(Duration::from_secs(30 * 86_400 - 1));
+        r.remount(root.path());
+        r.fetch(&key).await;
+        assert_eq!(r.fake.calls(Op::Fetch), 1);
+        r.wait(SECOND);
+        r.remount(root.path());
+        r.fetch(&key).await;
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn a_changed_instance_record_after_a_remount_drops_disk_content() {
+        let (mut r, root) = disk_rig();
+        let key = r.instances().await[0].key.clone();
+        r.fetch(&key).await;
+        let new = renumbered(&Archive::standard().content(&key).expect("content"));
+        r.fake
+            .update(|a| assert_eq!(a.insert(new.clone()).as_ref(), Ok(&key)));
+        r.remount(root.path());
+        r.instances().await;
+        assert_eq!(r.fetch(&key).await, new);
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn damaged_disk_content_is_fetched_again() {
+        let (mut r, root) = disk_rig();
+        let a = Archive::standard();
+        let key = a.keys().remove(0);
+        r.fetch(&key).await;
+        for p in stored(root.path()) {
+            let mut data = std::fs::read(&p).expect("read");
+            *data.last_mut().expect("payload") ^= 1;
+            std::fs::write(&p, data).expect("write");
+        }
+        r.remount(root.path());
+        assert_eq!(r.fetch(&key).await, *a.content(&key).expect("content"));
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
     }
 }

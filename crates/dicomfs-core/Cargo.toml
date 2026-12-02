@@ -12,12 +12,14 @@ async-trait.workspace = true
 dicom-core.workspace = true
 dicom-dictionary-std.workspace = true
 dicom-object.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

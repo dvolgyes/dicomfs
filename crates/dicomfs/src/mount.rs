@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use dicomfs_cache::{CachedBackend, Policy};
+use dicomfs_cache::{CachedBackend, Disk, DiskOptions, Policy};
 use dicomfs_core::{Backend, Clock};
 use dicomfs_vfs::{Options, Tree};
 use fuser::{Config, MountOption, Session, SessionUnmounter};
@@ -25,6 +25,8 @@ pub struct Settings {
     /// Most inode numbers kept for nodes the kernel holds no reference to.
     pub max_idle: usize,
     pub cache: Policy,
+    /// The disk tier of the cache, if any.
+    pub disk: Option<DiskOptions>,
     /// Clock of the cache validity periods.
     pub clock: Arc<dyn Clock>,
 }
@@ -37,11 +39,13 @@ pub struct Mount {
     ended: Option<oneshot::Receiver<()>>,
 }
 
-/// Mounts the tree over `backend` read-only at `at`, with a memory cache between them.
+/// Mounts the tree over `backend` read-only at `at`, with a memory cache and an optional disk
+/// cache between them.
 /// Backend calls run on `rt`.
 ///
 /// Fails when the kernel does not support parallel directory operations, because without them
-/// one slow lookup blocks every other lookup in its directory.
+/// one slow lookup blocks every other lookup in its directory, and when the disk cache
+/// directory is not private to the user.
 pub fn mount(
     backend: Arc<dyn Backend>,
     at: &Path,
@@ -60,7 +64,15 @@ pub fn mount(
         max_idle: settings.max_idle,
         mounted: settings.tree.mounted,
     };
-    let cached = Arc::new(CachedBackend::new(backend, settings.cache, settings.clock));
+    let disk = match &settings.disk {
+        Some(o) => Some(Disk::open(o, backend.id())?),
+        None => None,
+    };
+    let mut cached = CachedBackend::new(backend, settings.cache, settings.clock);
+    if let Some(d) = disk {
+        cached = cached.with_disk(d);
+    }
+    let cached = Arc::new(cached);
     let fs = Fs::new(Tree::new(cached, settings.tree), setup);
     let mut config = Config::default();
     config.mount_options = vec![

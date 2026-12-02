@@ -13,7 +13,7 @@ use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{Cli, Command, MountArgs};
+use crate::cli::{CacheCommand, Cli, Command, MountArgs};
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -32,7 +32,14 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
-    let Command::Mount(args) = cli.command;
+    let args = match cli.command {
+        Command::Mount(args) => *args,
+        Command::Cache(CacheCommand::Clear { disk_cache }) => {
+            dicomfs_cache::clear(&disk_cache)?;
+            tracing::info!(at = %disk_cache.display(), "disk cache cleared");
+            return Ok(());
+        }
+    };
     let backend = backend(&args)?;
     let settings = Settings {
         tree: Options {
@@ -47,6 +54,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         kernel_ttl: args.kernel_ttl,
         max_idle: args.max_idle_inodes,
         cache: args.cache.policy(),
+        disk: args.cache.disk(),
         clock: Arc::new(SystemClock),
     };
     let rt = tokio::runtime::Runtime::new()?;

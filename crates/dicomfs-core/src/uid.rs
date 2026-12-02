@@ -1,5 +1,7 @@
 use std::{fmt, str::FromStr, sync::Arc};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
 /// A validated DICOM unique identifier.
 ///
 /// A `Uid` contains only ASCII digits and dots, has 1 to 64 characters, and has no empty
@@ -72,6 +74,20 @@ impl fmt::Debug for Uid {
     }
 }
 
+impl Serialize for Uid {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+/// Decoding validates, so stored or received data cannot bring an invalid UID in.
+impl<'de> Deserialize<'de> for Uid {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Uid::parse(&s).map_err(de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +132,14 @@ mod tests {
         }
         assert_eq!(Uid::parse(&"1".repeat(65)), Err(UidError::TooLong));
         assert!(Uid::parse(&"1".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn decoding_validates() {
+        let u: Uid = serde_json::from_str(r#""1.2.3""#).expect("valid");
+        assert_eq!(serde_json::to_string(&u).expect("encodes"), r#""1.2.3""#);
+        assert!(serde_json::from_str::<Uid>(r#""../x""#).is_err());
+        assert!(serde_json::from_str::<Uid>(r#""""#).is_err());
     }
 
     proptest! {

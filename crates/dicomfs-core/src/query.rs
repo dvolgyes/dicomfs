@@ -1,16 +1,17 @@
 use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
 
 use crate::{PatientKey, Uid};
 
 /// Query for the patient listing.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PatientQuery {
     /// Maximum number of studies that the backend examines or patients it returns.
     pub limit: usize,
 }
 
 /// Query for a study listing. All present conditions must match.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StudyQuery {
     pub uid: Option<Uid>,
     pub patient: Option<PatientKey>,
@@ -32,7 +33,7 @@ impl StudyQuery {
 }
 
 /// Inclusive range of study dates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DateRange {
     pub first: Date,
     pub last: Date,

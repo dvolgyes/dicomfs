@@ -54,6 +54,7 @@ fn it_the_mount_serves_the_orthanc_archive() {
         kernel_ttl: Duration::from_secs(1),
         max_idle: 1000,
         cache: Policy::default(),
+        disk: None,
         clock: Arc::new(SystemClock),
     };
     let mount = dicomfs::mount(Arc::new(backend), dir.path(), settings, rt.handle().clone())

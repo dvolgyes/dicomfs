@@ -5,5 +5,5 @@ mod fs;
 mod inodes;
 mod mount;
 
-pub use dicomfs_cache::Policy;
+pub use dicomfs_cache::{DiskOptions, Policy};
 pub use mount::{Mount, Settings, mount};

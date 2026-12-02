@@ -2,11 +2,13 @@
 
 use std::{
     collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     time::{Duration, SystemTime},
 };
 
 use dicomfs_core::{PatientKey, Uid};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::store::Key;
 
@@ -70,17 +72,42 @@ struct Record {
     counts: Option<Counts>,
 }
 
+/// What a listing of a scope's children showed, and since when, kept with a stored listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    since: SystemTime,
+    print: u64,
+    counts: Option<Counts>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Activity {
     scopes: HashMap<Scope, Record>,
     owners: HashMap<Uid, PatientKey>,
 }
 
-/// A fingerprint of a record or listing, stable within one process.
+/// A fingerprint of a record or listing. SHA-256 makes it stable across runs of one build, so
+/// stored fingerprints stay comparable after a remount. Another build can hash differently;
+/// the scope then counts as changed once, which only shortens validity.
 pub(crate) fn print(v: &impl Hash) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = Stable(Sha256::new());
     v.hash(&mut h);
     h.finish()
+}
+
+struct Stable(Sha256);
+
+impl Hasher for Stable {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        let d = self.0.clone().finalize();
+        let mut first = [0; 8];
+        first.copy_from_slice(&d[..8]);
+        u64::from_le_bytes(first)
+    }
 }
 
 impl Activity {
@@ -120,6 +147,41 @@ impl Activity {
         let r = self.scopes.entry(scope.clone()).or_default();
         if r.counts.replace(counts).is_some_and(|o| o != counts) {
             self.changed(scope.clone(), now);
+        }
+    }
+
+    /// The record of a scope that has been listed.
+    pub(crate) fn snapshot(&self, scope: &Scope) -> Option<Snapshot> {
+        let r = self.scopes.get(scope)?;
+        Some(Snapshot {
+            since: r.since?,
+            print: r.print?,
+            counts: r.counts,
+        })
+    }
+
+    /// Takes over a snapshot stored by an earlier run, and returns whether the listing stored
+    /// with it still agrees with what this run has seen.
+    ///
+    /// A scope already listed in this run keeps its record. Counts a parent listing of this
+    /// run reports that differ from the snapshot's are a change.
+    pub(crate) fn recall(&mut self, scope: &Scope, s: &Snapshot, now: SystemTime) -> bool {
+        let r = self.scopes.entry(scope.clone()).or_default();
+        if r.since.is_some() {
+            return r.since == Some(s.since) && r.print == Some(s.print);
+        }
+        r.since = Some(s.since);
+        r.print = Some(s.print);
+        match (r.counts, s.counts) {
+            (Some(now_counts), Some(then)) if now_counts != then => {
+                self.changed(scope.clone(), now);
+                false
+            }
+            (None, then) => {
+                r.counts = then;
+                true
+            }
+            _ => true,
         }
     }
 
@@ -187,6 +249,32 @@ mod tests {
             assert_eq!(a.version(s), 1, "{s:?}");
             assert!(!a.quiet(s, HOUR, T0 + HOUR * 2), "{s:?}");
         }
+    }
+
+    #[test]
+    fn a_recalled_snapshot_keeps_its_quiet_time_unless_this_run_knows_better() {
+        let s = Scope::Study(uid("1.2"));
+        let mut earlier = Activity::default();
+        earlier.counted(&s, (Some(1), Some(4)), T0);
+        earlier.listed(&s, 7, T0);
+        let snap = earlier.snapshot(&s).expect("listed");
+
+        let mut a = Activity::default();
+        assert!(a.recall(&s, &snap, T0 + HOUR * 3));
+        assert!(a.quiet(&s, HOUR, T0 + HOUR));
+        a.listed(&s, 7, T0 + HOUR * 3);
+        assert_eq!(a.version(&s), 0, "the same listing is no change");
+
+        let mut listed = Activity::default();
+        listed.listed(&s, 7, T0 + HOUR);
+        assert!(!listed.recall(&s, &snap, T0 + HOUR * 3));
+        assert!(!listed.quiet(&s, HOUR, T0 + HOUR));
+
+        let mut recounted = Activity::default();
+        recounted.counted(&s, (Some(1), Some(5)), T0 + HOUR * 3);
+        assert!(!recounted.recall(&s, &snap, T0 + HOUR * 3));
+        assert_eq!(recounted.version(&s), 1);
+        assert!(!recounted.quiet(&s, HOUR, T0 + HOUR * 3));
     }
 
     #[test]

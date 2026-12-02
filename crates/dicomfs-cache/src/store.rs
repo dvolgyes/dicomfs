@@ -10,10 +10,11 @@ use std::{
 use dicomfs_core::{
     Instance, InstanceKey, Listing, Patient, PatientQuery, Series, Study, StudyQuery, Uid,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as Gate, OwnedMutexGuard};
 
 /// Identity of a backend answer.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Key {
     Patients(PatientQuery),
     Studies(StudyQuery),
@@ -35,6 +36,30 @@ pub(crate) enum Value {
 pub(crate) const OVERHEAD: u64 = 128;
 
 impl Value {
+    /// The bytes that represent this answer on disk, if it can be represented.
+    pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        let json = match self {
+            Value::Patients(l) => serde_json::to_vec(&**l),
+            Value::Studies(l) => serde_json::to_vec(&**l),
+            Value::Series(l) => serde_json::to_vec(&**l),
+            Value::Instances(l) => serde_json::to_vec(&**l),
+            Value::Content(c) => return Some(c.to_vec()),
+        };
+        json.ok()
+    }
+
+    /// The answer to `key` that `bytes` represent, or `None` if they represent none.
+    pub(crate) fn decode(key: &Key, bytes: Vec<u8>) -> Option<Value> {
+        let v = match key {
+            Key::Patients(_) => Value::Patients(Arc::new(serde_json::from_slice(&bytes).ok()?)),
+            Key::Studies(_) => Value::Studies(Arc::new(serde_json::from_slice(&bytes).ok()?)),
+            Key::Series(_) => Value::Series(Arc::new(serde_json::from_slice(&bytes).ok()?)),
+            Key::Instances(..) => Value::Instances(Arc::new(serde_json::from_slice(&bytes).ok()?)),
+            Key::Content(_) => Value::Content(bytes.into()),
+        };
+        Some(v)
+    }
+
     /// Approximate memory use in bytes. Listings count their records, not the text they own.
     fn weight(&self) -> u64 {
         let records = |n: usize, each: usize| (n * each) as u64;

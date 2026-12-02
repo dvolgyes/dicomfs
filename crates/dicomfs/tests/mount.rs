@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs::{Mount, Policy, Settings};
+use dicomfs::{DiskOptions, Mount, Policy, Settings};
 use dicomfs_core::{BackendError, InstanceKey};
 use dicomfs_testkit::{Archive, FakeBackend, FakeClock, Op, fixture};
 use dicomfs_vfs::{Options, TRUNCATED};
@@ -27,7 +27,7 @@ struct Mounted {
     mount: Option<Mount>,
     backend: Arc<FakeBackend>,
     clock: Arc<FakeClock>,
-    _rt: tokio::runtime::Runtime,
+    rt: tokio::runtime::Runtime,
     dir: TempDir,
 }
 
@@ -47,8 +47,12 @@ fn mounted(limit: usize) -> Option<Mounted> {
 /// Longer than the kernel TTL of the test mounts, so that the next request reaches the cache.
 const KERNEL_EXPIRY: Duration = Duration::from_millis(1200);
 
-#[allow(clippy::print_stderr)]
 fn mounted_with(limit: usize, cache: Policy) -> Option<Mounted> {
+    mounted_on(limit, cache, None)
+}
+
+#[allow(clippy::print_stderr)]
+fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<Mounted> {
     if !Path::new("/dev/fuse").exists() {
         eprintln!("SKIPPED: /dev/fuse is missing");
         return None;
@@ -57,33 +61,42 @@ fn mounted_with(limit: usize, cache: Policy) -> Option<Mounted> {
         .enable_all()
         .build()
         .expect("runtime");
-    let backend = Arc::new(FakeBackend::new(Archive::standard()));
-    let clock = Arc::new(FakeClock::default());
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point");
-    let settings = Settings {
-        tree: Options {
-            limit,
-            years: 2023..=2024,
-            tz: TimeZone::UTC,
-            mounted: SystemTime::now(),
-        },
-        kernel_ttl: Duration::from_secs(1),
-        max_idle: 1000,
-        cache,
-        clock: clock.clone(),
+    let mut m = Mounted {
+        mount: None,
+        backend: Arc::new(FakeBackend::new(Archive::standard())),
+        clock: Arc::new(FakeClock::default()),
+        rt,
+        dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point"),
     };
-    let mount =
-        dicomfs::mount(backend.clone(), dir.path(), settings, rt.handle().clone()).expect("mount");
-    Some(Mounted {
-        mount: Some(mount),
-        backend,
-        clock,
-        _rt: rt,
-        dir,
-    })
+    m.start(limit, cache, disk);
+    Some(m)
 }
 
 impl Mounted {
+    /// Mounts again over the same backend and clock, after an unmount if mounted.
+    fn start(&mut self, limit: usize, cache: Policy, disk: Option<DiskOptions>) {
+        if let Some(old) = self.mount.take() {
+            old.unmount().expect("unmount");
+        }
+        let settings = Settings {
+            tree: Options {
+                limit,
+                years: 2023..=2024,
+                tz: TimeZone::UTC,
+                mounted: SystemTime::now(),
+            },
+            kernel_ttl: Duration::from_secs(1),
+            max_idle: 1000,
+            cache,
+            disk,
+            clock: self.clock.clone(),
+        };
+        let backend = self.backend.clone();
+        let mount = dicomfs::mount(backend, self.dir.path(), settings, self.rt.handle().clone())
+            .expect("mount");
+        self.mount = Some(mount);
+    }
+
     fn path(&self, rel: &str) -> PathBuf {
         self.dir.path().join(rel)
     }
@@ -450,4 +463,45 @@ fn a_quiet_series_keeps_its_listing_past_the_active_ttl() {
     thread::sleep(KERNEL_EXPIRY);
     names(&dir);
     assert_eq!(m.backend.calls(Op::Instances), before);
+}
+
+#[test]
+fn a_remount_with_a_disk_cache_reads_without_the_server() {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("cache root");
+    let disk = || {
+        Some(DiskOptions {
+            dir: root.path().join("cache"),
+            max: 1 << 30,
+            blob_ttl: Duration::from_hours(720),
+        })
+    };
+    let Some(mut m) = mounted_on(100, Policy::default(), disk()) else {
+        return;
+    };
+    let a = Archive::standard();
+    let mut dirs: Vec<PathBuf> = a.keys().iter().map(|k| m.file(k)).collect();
+    for p in &dirs {
+        fs::read(p).expect("read");
+    }
+    dirs = dirs
+        .iter()
+        .map(|p| p.parent().expect("series").to_owned())
+        .collect();
+    m.clock.advance(Duration::from_hours(1));
+    thread::sleep(KERNEL_EXPIRY);
+    for d in &dirs {
+        names(d);
+    }
+    let (fetches, listings) = (m.backend.calls(Op::Fetch), m.backend.calls(Op::Instances));
+    assert_eq!(fetches, a.keys().len());
+
+    m.start(100, Policy::default(), disk());
+    for k in a.keys() {
+        assert_eq!(
+            fs::read(m.file(&k)).expect("read"),
+            *a.content(&k).expect("content")
+        );
+    }
+    assert_eq!(m.backend.calls(Op::Fetch), fetches);
+    assert_eq!(m.backend.calls(Op::Instances), listings);
 }

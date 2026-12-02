@@ -527,7 +527,13 @@ dependencies = [
  "dicom-object",
  "dicomfs-core",
  "dicomfs-testkit",
+ "nix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -540,6 +546,8 @@ dependencies = [
  "dicom-object",
  "jiff",
  "proptest",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::Uid;
 
 /// Identity of a patient: `PatientID` qualified by `IssuerOfPatientID`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PatientKey {
     pub id: String,
     pub issuer: Option<String>,
@@ -13,14 +15,14 @@ pub struct PatientKey {
 ///
 /// The values are not parsed here, because servers send partial and legacy forms; the
 /// consumer decides how to interpret them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Moment {
     pub date: Option<String>,
     pub time: Option<String>,
 }
 
 /// A patient, as derived from the studies or a patient-level query.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Patient {
     pub key: PatientKey,
     /// Alphabetic group of `PatientName`, in DICOM PN form (`FAMILY^GIVEN`).
@@ -55,7 +57,7 @@ impl Patient {
 }
 
 /// A study.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Study {
     pub uid: Uid,
     pub patient: PatientKey,
@@ -74,7 +76,7 @@ pub struct Study {
 }
 
 /// A series.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Series {
     pub uid: Uid,
     pub study: Uid,
@@ -87,7 +89,7 @@ pub struct Series {
 }
 
 /// Location of an instance in the study and series hierarchy.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InstanceKey {
     pub study: Uid,
     pub series: Uid,
@@ -95,7 +97,7 @@ pub struct InstanceKey {
 }
 
 /// A composite instance (one stored file).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Instance {
     pub key: InstanceKey,
     pub sop_class: Option<Uid>,
@@ -111,7 +113,7 @@ pub struct Instance {
 }
 
 /// Result of a listing query that can stop at a limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listing<T> {
     pub items: Vec<T>,
     /// True when the server may hold more matches than `items`.

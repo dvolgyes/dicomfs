@@ -9,9 +9,9 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use dicomfs::Policy;
+use dicomfs::{DiskOptions, Policy};
 use dicomfs_dicomweb::{Config, Token};
-use jiff::{SignedDuration, tz::TimeZone};
+use jiff::{Span, SpanRelativeTo, tz::TimeZone};
 use reqwest::Url;
 
 #[derive(Debug, Parser)]
@@ -24,7 +24,20 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Mounts the archive read-only until SIGINT or SIGTERM.
-    Mount(MountArgs),
+    Mount(Box<MountArgs>),
+    /// Manages the disk cache.
+    #[command(subcommand)]
+    Cache(CacheCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CacheCommand {
+    /// Removes every file of the disk cache.
+    Clear {
+        /// Directory of the disk cache.
+        #[arg(long)]
+        disk_cache: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -78,9 +91,28 @@ pub(crate) struct CacheArgs {
     /// Largest single answer kept in memory; larger ones pass through.
     #[arg(long, default_value = "64MiB", value_parser = bytes)]
     memory_max_item: u64,
+    /// Directory of the disk cache, which keeps content and quiet listings across mounts.
+    /// Off without this flag. Only you may access it (chmod 700). The files are not
+    /// encrypted: they hold patient data.
+    #[arg(long)]
+    disk_cache: Option<PathBuf>,
+    /// Most bytes kept on disk.
+    #[arg(long, default_value = "20GiB", value_parser = bytes)]
+    disk_max: u64,
+    /// Validity of instance content on disk, from its retrieval.
+    #[arg(long, default_value = "30d", value_parser = duration)]
+    disk_blob_ttl: Duration,
 }
 
 impl CacheArgs {
+    pub(crate) fn disk(&self) -> Option<DiskOptions> {
+        Some(DiskOptions {
+            dir: self.disk_cache.clone()?,
+            max: self.disk_max,
+            blob_ttl: self.disk_blob_ttl,
+        })
+    }
+
     pub(crate) fn policy(&self) -> Policy {
         Policy {
             global_ttl: self.global_ttl,
@@ -183,8 +215,12 @@ fn zone(s: &str) -> Result<TimeZone, String> {
     TimeZone::get(s).map_err(|e| e.to_string())
 }
 
+/// A duration with units up to days and weeks, such as 90s, 1h 30m or 30d. A day is 24 hours.
 fn duration(s: &str) -> Result<Duration, String> {
-    let d: SignedDuration = s.parse().map_err(|e: jiff::Error| e.to_string())?;
+    let span: Span = s.parse().map_err(|e: jiff::Error| e.to_string())?;
+    let d = span
+        .to_duration(SpanRelativeTo::days_are_24_hours())
+        .map_err(|e| e.to_string())?;
     Duration::try_from(d).map_err(|_| format!("negative duration: {s}"))
 }
 
@@ -205,8 +241,10 @@ mod tests {
     fn durations_use_units() {
         assert_eq!(duration("60s"), Ok(Duration::from_secs(60)));
         assert_eq!(duration("1h 30m"), Ok(Duration::from_mins(90)));
+        assert_eq!(duration("30d"), Ok(Duration::from_hours(720)));
         assert!(duration("-5s").is_err());
         assert!(duration("60").is_err());
+        assert!(duration("1mo").is_err(), "months differ in length");
     }
 
     #[test]
@@ -221,28 +259,36 @@ mod tests {
         assert!(bytes("20000000TiB").is_err());
     }
 
+    fn parse(args: &[&str]) -> Command {
+        Cli::try_parse_from([&["dicomfs"], args].concat())
+            .expect("parses")
+            .command
+    }
+
+    fn mount(extra: &[&str]) -> MountArgs {
+        let Command::Mount(m) = parse(&[&["mount", "/mnt"], extra].concat()) else {
+            panic!("a mount command");
+        };
+        *m
+    }
+
     #[test]
     fn cache_defaults_are_the_policy_defaults() {
-        let cli = Cli::try_parse_from(["dicomfs", "mount", "/mnt"]).expect("parses");
-        let Command::Mount(args) = cli.command;
+        let args = mount(&[]);
         assert_eq!(args.cache.policy(), Policy::default());
+        assert_eq!(args.cache.disk(), None, "the disk cache is off by default");
     }
 
     #[test]
     fn cache_flags_set_the_policy() {
-        let cli = Cli::try_parse_from([
-            "dicomfs",
-            "mount",
-            "/mnt",
+        let args = mount(&[
             "--global-ttl=5s",
             "--active-ttl=6s",
             "--quiet-window=7s",
             "--quiet-ttl=8s",
             "--memory-max=9KiB",
             "--memory-max-item=10",
-        ])
-        .expect("parses");
-        let Command::Mount(args) = cli.command;
+        ]);
         let secs = Duration::from_secs;
         assert_eq!(
             args.cache.policy(),
@@ -257,10 +303,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn disk_flags_set_the_disk_cache() {
+        let on = mount(&["--disk-cache=/c"]).cache.disk();
+        assert_eq!(
+            on,
+            Some(DiskOptions {
+                dir: "/c".into(),
+                max: 20 << 30,
+                blob_ttl: Duration::from_hours(720),
+            })
+        );
+        let set = mount(&["--disk-cache=/c", "--disk-max=1GiB", "--disk-blob-ttl=2d"]);
+        let set = set.cache.disk().expect("on");
+        assert_eq!((set.max, set.blob_ttl), (1 << 30, Duration::from_hours(48)));
+        let Command::Cache(CacheCommand::Clear { disk_cache }) =
+            parse(&["cache", "clear", "--disk-cache=/c"])
+        else {
+            panic!("a cache clear command");
+        };
+        assert_eq!(disk_cache, PathBuf::from("/c"));
+    }
+
     fn server(extra: &[&str]) -> ServerArgs {
-        let args = [&["dicomfs", "mount", "/mnt"], extra].concat();
-        let Command::Mount(m) = Cli::try_parse_from(args).expect("parses").command;
-        m.server
+        mount(extra).server
     }
 
     fn secret(mode: u32) -> tempfile::NamedTempFile {
