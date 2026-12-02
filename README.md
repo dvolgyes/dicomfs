@@ -1,5 +1,16 @@
 # dicomfs
 
+<p>
+  <a href="https://github.com/dvolgyes/dicomfs/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dvolgyes/dicomfs/actions/workflows/ci.yml/badge.svg" /></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Version: 0.1.0" src="https://img.shields.io/badge/version-0.1.0-orange.svg" /></a>
+  <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-yellow.svg" /></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-green.svg" /></a>
+  <a href="https://www.rust-lang.org/"><img alt="Rust: >=1.95" src="https://img.shields.io/badge/rust-%3E=1.95-blue.svg" /></a>
+  <a href="https://github.com/libfuse/libfuse"><img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux-lightgrey.svg" /></a>
+</p>
+
 dicomfs is a FUSE filesystem for Linux.
 It shows the patients, studies, series and instances of a DICOM server as a directory tree.
 It connects to the server through DICOMweb or DIMSE.
