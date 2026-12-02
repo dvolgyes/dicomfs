@@ -1,13 +1,14 @@
-//! DIMSE (C-FIND, C-GET) backend for dicomfs.
+//! DIMSE (C-FIND, C-GET, C-STORE) backend for dicomfs.
 //!
 //! Each operation uses its own association with the Study Root information model. A
 //! retrieve is a C-GET: the server sends the instance as a C-STORE sub-operation on the same
-//! association, so dicomfs needs no listening port. The connection is not encrypted, and the
-//! only identity is the AE title: use DIMSE on trusted networks only. Errors and logs carry no
-//! patient data and no PDU content.
+//! association, so dicomfs needs no listening port. A store is a C-STORE on an association of
+//! its own. The connection is not encrypted, and the only identity is the AE title: use DIMSE
+//! on trusted networks only. Errors and logs carry no patient data and no PDU content.
 
 mod find;
 mod get;
+mod store;
 mod wire;
 
 use std::{net::IpAddr, time::Duration};
@@ -15,7 +16,7 @@ use std::{net::IpAddr, time::Duration};
 use async_trait::async_trait;
 use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
-use dicom_ul::ClientAssociationOptions;
+use dicom_ul::{ClientAssociationOptions, association::Error as UlError};
 use dicomfs_core::{
     Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
     Series, Sink, Study, StudyQuery, Uid, attributes,
@@ -57,7 +58,7 @@ pub enum ConfigError {
     AeTitle(&'static str),
 }
 
-/// A DIMSE peer that supports Study Root C-FIND and C-GET.
+/// A DIMSE peer that supports Study Root C-FIND and C-GET, and C-STORE for uploads.
 #[derive(Debug)]
 pub struct Dimse {
     id: BackendId,
@@ -88,6 +89,15 @@ impl Dimse {
 
     /// Establishes an association with the proposed presentation contexts of `options`.
     async fn open(&self, options: ClientAssociationOptions<'_>) -> Result<Channel, BackendError> {
+        self.associate(options).await?.map_err(wire::link)
+    }
+
+    /// As [`Self::open`], but a failure of the upper layer stays unmapped; the outer error is
+    /// the overall timeout.
+    async fn associate(
+        &self,
+        options: ClientAssociationOptions<'_>,
+    ) -> Result<Result<Channel, UlError>, BackendError> {
         let c = &self.config;
         let assoc = options
             .calling_ae_title(c.calling.as_str())
@@ -99,9 +109,8 @@ impl Dimse {
             .establish_async((c.host.as_str(), c.port));
         let assoc = tokio::time::timeout(c.timeout, assoc)
             .await
-            .map_err(|_| BackendError::Timeout)?
-            .map_err(wire::link)?;
-        Ok(Channel::new(assoc))
+            .map_err(|_| BackendError::Timeout)?;
+        Ok(assoc.map(Channel::new))
     }
 
     /// Runs one C-FIND on its own association. See [`find::run`].

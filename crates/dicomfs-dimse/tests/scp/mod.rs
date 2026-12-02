@@ -1,5 +1,5 @@
-//! A scripted DIMSE server for fault tests. It answers C-FIND and C-GET as its [`Plan`]
-//! says, and records the identifiers it receives.
+//! A scripted DIMSE server for fault tests. It answers C-FIND, C-GET and C-STORE as its
+//! [`Plan`] says, and records the identifiers and the stores it receives.
 
 use std::{
     net::SocketAddr,
@@ -45,12 +45,26 @@ pub(crate) enum Get {
     Abort,
 }
 
+/// How the server answers a C-STORE.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Store {
+    /// Receives the data set, then answers with this status.
+    Status(u16),
+    /// Receives the data set, then answers with a success in a message of this command field.
+    Field(u16),
+    /// Aborts the association after the command set.
+    Abort,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
     /// Pending C-FIND responses, one per match.
     pub(crate) matches: Vec<InMemDicomObject>,
     pub(crate) find_status: u16,
     pub(crate) get: Get,
+    pub(crate) store: Store,
+    /// Largest PDU the server accepts.
+    pub(crate) max_pdu: u32,
     /// Accepts connections but never answers.
     pub(crate) silent: bool,
 }
@@ -65,24 +79,42 @@ impl Default for Plan {
                 completed: 0,
                 failed: 0,
             },
+            store: Store::Status(0),
+            max_pdu: 16 << 10,
             silent: false,
         }
     }
 }
 
+/// A received C-STORE request.
+#[derive(Debug, Clone)]
+pub(crate) struct Stored {
+    pub(crate) command: InMemDicomObject,
+    /// Transfer syntax of the presentation context.
+    pub(crate) syntax: String,
+    pub(crate) data: Vec<u8>,
+    /// Sizes of the received data fragments.
+    pub(crate) fragments: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+struct Log {
+    requests: Vec<InMemDicomObject>,
+    stores: Vec<Stored>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Scp {
     pub(crate) addr: SocketAddr,
-    /// Identifiers of the received C-FIND and C-GET requests.
-    pub(crate) requests: Arc<Mutex<Vec<InMemDicomObject>>>,
+    log: Arc<Mutex<Log>>,
 }
 
 impl Scp {
     pub(crate) async fn start(plan: Plan) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = requests.clone();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let seen = log.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let (plan, seen) = (plan.clone(), seen.clone());
@@ -96,30 +128,50 @@ impl Scp {
                 });
             }
         });
-        Self { addr, requests }
+        Self { addr, log }
     }
 
+    /// Identifiers of the received C-FIND and C-GET requests.
     pub(crate) fn requests(&self) -> Vec<InMemDicomObject> {
-        self.requests.lock().expect("lock").clone()
+        self.log.lock().expect("lock").requests.clone()
+    }
+
+    pub(crate) fn stores(&self) -> Vec<Stored> {
+        self.log.lock().expect("lock").stores.clone()
     }
 }
 
-async fn serve(tcp: TcpStream, plan: &Plan, seen: &Mutex<Vec<InMemDicomObject>>) {
+async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
     let Ok(mut a) = ServerAssociationOptions::new()
         .accept_called_ae_title()
         .ae_title(AE_TITLE)
         .promiscuous(true)
         .with_transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+        .max_pdu_length(plan.max_pdu)
         .read_timeout(Duration::from_secs(5))
         .establish_async(tcp)
         .await
     else {
         return;
     };
-    let Some((pc, command, identifier)) = request(&mut a).await else {
+    if let Store::Abort = plan.store {
+        let Some(Pdu::PData { data }) = a.receive().await.ok() else {
+            return;
+        };
+        if data.iter().any(|v| v.value_type == PDataValueType::Command) {
+            let _ = a.abort().await;
+            return;
+        }
+    }
+    let Some(m) = request(&mut a).await else {
         return;
     };
-    seen.lock().expect("lock").push(identifier);
+    if number(&m.command, tags::COMMAND_FIELD) == 0x0001 {
+        store(&mut a, plan.store, m, log).await;
+        return;
+    }
+    log.lock().expect("lock").requests.push(m.identifier());
+    let (pc, command) = (m.pc, m.command);
     let class = text(&command, tags::AFFECTED_SOP_CLASS_UID);
     match number(&command, tags::COMMAND_FIELD) {
         0x0020 => {
@@ -179,6 +231,49 @@ async fn serve(tcp: TcpStream, plan: &Plan, seen: &Mutex<Vec<InMemDicomObject>>)
         },
         _ => return,
     }
+    release(&mut a).await;
+}
+
+/// Records a C-STORE request and answers it as `plan` says.
+async fn store(
+    a: &mut AsyncServerAssociation<TcpStream>,
+    plan: Store,
+    m: Message,
+    log: &Mutex<Log>,
+) {
+    let (field, status) = match plan {
+        Store::Status(s) => (0x8001, s),
+        Store::Field(f) => (f, 0),
+        Store::Abort => return,
+    };
+    let syntax = a
+        .presentation_contexts()
+        .iter()
+        .find(|c| c.id == m.pc)
+        .map(|c| c.transfer_syntax.trim_end_matches('\0').to_owned())
+        .unwrap_or_default();
+    let class = text(&m.command, tags::AFFECTED_SOP_CLASS_UID);
+    let instance = text(&m.command, tags::AFFECTED_SOP_INSTANCE_UID);
+    let pc = m.pc;
+    log.lock().expect("lock").stores.push(Stored {
+        command: m.command,
+        syntax,
+        data: m.data,
+        fragments: m.fragments,
+    });
+    let rsp = response(
+        field,
+        &class,
+        status,
+        false,
+        &[el(tags::AFFECTED_SOP_INSTANCE_UID, VR::UI, instance)],
+    );
+    send(a, pc, &rsp, None).await;
+    release(a).await;
+}
+
+/// Answers the release request of the client.
+async fn release(a: &mut AsyncServerAssociation<TcpStream>) {
     while let Ok(pdu) = a.receive().await {
         if matches!(pdu, Pdu::ReleaseRQ) {
             let _ = a.send(&Pdu::ReleaseRP).await;
@@ -229,11 +324,29 @@ fn response(
     InMemDicomObject::command_from_element_iter(elements)
 }
 
+/// One received message.
+struct Message {
+    pc: u8,
+    command: InMemDicomObject,
+    data: Vec<u8>,
+    fragments: Vec<usize>,
+}
+
+impl Message {
+    /// The data set as an identifier; empty without a data set.
+    fn identifier(&self) -> InMemDicomObject {
+        if self.data.is_empty() {
+            InMemDicomObject::new_empty()
+        } else {
+            decode(&self.data)
+        }
+    }
+}
+
 /// Receives one message: the context, the command set and the data set (empty without one).
-async fn request(
-    a: &mut AsyncServerAssociation<TcpStream>,
-) -> Option<(u8, InMemDicomObject, InMemDicomObject)> {
+async fn request(a: &mut AsyncServerAssociation<TcpStream>) -> Option<Message> {
     let (mut command, mut data, mut pc) = (Vec::new(), Vec::new(), 0);
+    let mut fragments = Vec::new();
     let mut command_done = false;
     loop {
         let Pdu::PData { data: values } = a.receive().await.ok()? else {
@@ -245,16 +358,28 @@ async fn request(
                 command.extend_from_slice(&v.data);
                 command_done = v.is_last;
             } else {
+                fragments.push(v.data.len());
                 data.extend_from_slice(&v.data);
                 if v.is_last {
-                    return Some((pc, decode_command(&command), decode(&data)));
+                    let command = decode_command(&command);
+                    return Some(Message {
+                        pc,
+                        command,
+                        data,
+                        fragments,
+                    });
                 }
             }
         }
         if command_done {
             let c = decode_command(&command);
             if number(&c, tags::COMMAND_DATA_SET_TYPE) == 0x0101 {
-                return Some((pc, c, InMemDicomObject::new_empty()));
+                return Some(Message {
+                    pc,
+                    command: c,
+                    data,
+                    fragments,
+                });
             }
         }
     }

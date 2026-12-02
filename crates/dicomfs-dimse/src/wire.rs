@@ -12,11 +12,16 @@ use dicom_ul::{
     association::{AsyncClientAssociation, Error as UlError},
     pdu::{PDataValue, PDataValueType, Pdu},
 };
-use dicomfs_core::{BackendError, Sink, Uid};
-use tokio::{io::AsyncWriteExt, net::TcpStream};
+use dicomfs_core::{BackendError, Sink, Source, Uid};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 
 /// Most bytes of one command set. Real command sets have a few hundred bytes.
 const MAX_COMMAND: usize = 64 << 10;
+/// Bytes of a PDU that are not fragment data: item length, context ID and control header.
+const PDV_HEADER: u32 = 6;
 
 pub(crate) const C_STORE_RQ: u16 = 0x0001;
 pub(crate) const C_STORE_RSP: u16 = 0x8001;
@@ -211,6 +216,44 @@ impl Channel {
             .send(&Pdu::PData { data: values })
             .await
             .map_err(link)
+    }
+
+    /// Sends `len` bytes of `data` as the data set of the message on `pc`, one fragment per
+    /// PDU, each PDU no larger than the server accepts and than `limit`.
+    pub(crate) async fn send_data(
+        &mut self,
+        pc: u8,
+        data: &mut Source<'_>,
+        len: u64,
+        limit: u32,
+    ) -> Result<(), BackendError> {
+        let size = self
+            .assoc
+            .acceptor_max_pdu_length()
+            .min(limit)
+            .checked_sub(PDV_HEADER)
+            .filter(|s| *s > 0)
+            .ok_or_else(|| BackendError::Protocol("the server accepts no data PDU".into()))?;
+        let mut left = len;
+        loop {
+            let n = usize::try_from(left.min(u64::from(size))).unwrap_or(0);
+            let mut buf = vec![0; n];
+            data.read_exact(&mut buf).await?;
+            left -= n as u64;
+            let value = PDataValue {
+                presentation_context_id: pc,
+                value_type: PDataValueType::Data,
+                is_last: left == 0,
+                data: buf,
+            };
+            self.assoc
+                .send(&Pdu::PData { data: vec![value] })
+                .await
+                .map_err(link)?;
+            if left == 0 {
+                return Ok(());
+            }
+        }
     }
 
     async fn fragment(&mut self) -> Result<PDataValue, BackendError> {

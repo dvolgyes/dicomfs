@@ -42,15 +42,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     };
     let (backend, store) = backend(&args)?;
-    let upload = match (args.upload, store) {
-        (false, _) => None,
-        (true, Some(to)) => Some(
+    let upload = if args.upload {
+        Some(
             args.uploading
-                .uploading(to, std::env::var_os("XDG_RUNTIME_DIR"))?,
-        ),
-        (true, None) => {
-            return Err("this backend cannot store files yet; mount it without --upload".into());
-        }
+                .uploading(store, std::env::var_os("XDG_RUNTIME_DIR"))?,
+        )
+    } else {
+        None
     };
     let settings = Settings {
         tree: Options {
@@ -88,8 +86,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The backend that reads, and the one that stores uploads if it can.
-type Server = (Arc<dyn Backend>, Option<Arc<dyn Upload>>);
+/// The backend as reader and as store of uploads.
+type Server = (Arc<dyn Backend>, Arc<dyn Upload>);
 
 fn backend(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
     let dimse = args.server.dimse();
@@ -99,12 +97,12 @@ fn backend(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
             tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");
         }
         tracing::info!(backend = %b.id(), "using DICOMweb");
-        return Ok((b.clone(), Some(b)));
+        return Ok((b.clone(), b));
     }
     if let Some(config) = dimse {
-        let b = Dimse::new(config)?;
+        let b = Arc::new(Dimse::new(config)?);
         tracing::info!(backend = %b.id(), "using DIMSE");
-        return Ok((Arc::new(b), None));
+        return Ok((b.clone(), b));
     }
     fake(args)
 }
@@ -114,7 +112,7 @@ fn fake(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
     use dicomfs_testkit::{Archive, FakeBackend};
     if args.fake {
         let b = Arc::new(FakeBackend::new(Archive::standard()));
-        return Ok((b.clone(), Some(b)));
+        return Ok((b.clone(), b));
     }
     Err("no backend selected; give --dicomweb-url, --dimse-host or --fake".into())
 }

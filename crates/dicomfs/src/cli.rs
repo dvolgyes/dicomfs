@@ -253,7 +253,8 @@ pub(crate) struct ServerArgs {
     #[arg(long)]
     ca_file: Option<PathBuf>,
     /// Limit of one search request (DIMSE: of association setup and of each wait for a
-    /// message), and of each wait for data during a retrieve.
+    /// message), and of each wait for data during a retrieve. A store fails when the server
+    /// takes no data, or gives no answer after the last byte, for this long.
     #[arg(long, default_value = "30s", value_parser = duration)]
     request_timeout: Duration,
     /// Most bytes of one search response (DIMSE: of all matches of one C-FIND).

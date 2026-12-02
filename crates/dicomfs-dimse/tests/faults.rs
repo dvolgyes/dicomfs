@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 
 use dicom_core::VR;
 use dicom_dictionary_std::{tags, uids};
-use dicom_object::InMemDicomObject;
-use dicom_transfer_syntax_registry::entries;
-use dicomfs_core::{Backend, BackendError, DateRange, InstanceKey, PatientKey, StudyQuery, Uid};
+use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+use dicom_transfer_syntax_registry::{TransferSyntax, entries};
+use dicomfs_core::{
+    Backend, BackendError, DateRange, InstanceKey, Item, PatientKey, Receipt, StudyQuery, Uid,
+    Upload, UploadError, validate,
+};
 use dicomfs_dimse::{Config, Dimse};
 use jiff::civil::date;
-use scp::{AE_TITLE, Get, Plan, Scp, el, text};
+use scp::{AE_TITLE, Get, Plan, Scp, Store, el, text};
 
 const STUDY: &str = "1.2.826.0.1.1";
 const SERIES: &str = "1.2.826.0.1.1.2";
@@ -353,6 +356,140 @@ async fn a_wrong_or_second_instance_is_refused() {
         assert!(
             matches!(err, BackendError::Protocol(_)),
             "{instance} x{copies}: {err:?}"
+        );
+    }
+}
+
+/// A Part 10 file of [`instance`] with `pixels` bytes of pixel data in `ts`, and its item.
+fn upload(ts: &TransferSyntax, pixels: usize) -> (Vec<u8>, Item) {
+    let mut o = instance();
+    o.put(el(tags::PIXEL_DATA, VR::OW, vec![7_u8; pixels]));
+    o.put(el(tags::PATIENT_ID, VR::LO, "P1"));
+    let meta = FileMetaTableBuilder::new()
+        .media_storage_sop_class_uid(uids::CT_IMAGE_STORAGE)
+        .media_storage_sop_instance_uid(INSTANCE)
+        .transfer_syntax(ts.uid())
+        .implementation_class_uid("2.25.1")
+        .build()
+        .expect("meta group");
+    let mut f = vec![0; 128];
+    f.extend_from_slice(b"DICM");
+    meta.write(&mut f).expect("meta group");
+    o.write_dataset_with_ts(&mut f, ts).expect("data set");
+    let item = validate(std::io::Cursor::new(&f), u64::MAX).expect("a valid file");
+    (f, item)
+}
+
+async fn store(plan: Plan, f: &[u8], item: &Item) -> (Result<Receipt, UploadError>, Scp) {
+    let scp = Scp::start(plan).await;
+    let r = client(&scp).store(&mut &f[..], item).await;
+    (r, scp)
+}
+
+#[tokio::test]
+async fn a_store_sends_the_data_set_as_it_is_in_fragments_that_fit() {
+    let ts = entries::EXPLICIT_VR_LITTLE_ENDIAN.erased();
+    for (max_pdu, largest) in [(4096, 4090), (1 << 20, (128 << 10) - 6)] {
+        let (f, item) = upload(&ts, 300_000);
+        let plan = Plan {
+            max_pdu,
+            ..Plan::default()
+        };
+        let (r, scp) = store(plan, &f, &item).await;
+        assert_eq!(r.expect("stored"), Receipt::default());
+        let stores = scp.stores();
+        assert_eq!(stores.len(), 1);
+        let s = &stores[0];
+        assert!(s.data[..] == f[usize::try_from(item.data_offset).expect("small")..]);
+        assert_eq!(s.syntax, uids::EXPLICIT_VR_LITTLE_ENDIAN);
+        assert_eq!(
+            text(&s.command, tags::AFFECTED_SOP_CLASS_UID),
+            uids::CT_IMAGE_STORAGE
+        );
+        assert_eq!(text(&s.command, tags::AFFECTED_SOP_INSTANCE_UID), INSTANCE);
+        assert_eq!(s.fragments.iter().max(), Some(&largest), "{max_pdu}");
+    }
+}
+
+#[tokio::test]
+async fn the_store_status_decides_the_outcome() {
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    let plan = |s| Plan {
+        store: Store::Status(s),
+        ..Plan::default()
+    };
+    let (r, _) = store(plan(0xB007), &f, &item).await;
+    assert_eq!(
+        r.expect("stored with a warning").warnings,
+        ["warning status B007"]
+    );
+    for (status, want) in [
+        (0x0111, "Exists"),
+        (0xA700, "Unavailable"),
+        (0xA7FF, "Unavailable"),
+        (0xC000, "Refused"),
+        (0xA900, "Refused"),
+        (0xFE00, "Refused"),
+        (0xFF00, "Refused"),
+    ] {
+        let (r, _) = store(plan(status), &f, &item).await;
+        let got = format!("{:?}", r.expect_err("fails"));
+        assert!(got.starts_with(want), "{status:04X}: {got}");
+    }
+}
+
+#[tokio::test]
+async fn a_syntax_the_server_does_not_accept_is_refused() {
+    let (f, item) = upload(&entries::IMPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    let (r, scp) = store(Plan::default(), &f, &item).await;
+    assert!(matches!(r, Err(UploadError::Refused(_))), "{r:?}");
+    assert!(scp.stores().is_empty());
+}
+
+#[tokio::test]
+async fn an_abort_during_a_store_is_unavailable() {
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    let plan = Plan {
+        store: Store::Abort,
+        ..Plan::default()
+    };
+    let (r, _) = store(plan, &f, &item).await;
+    assert!(matches!(r, Err(UploadError::Unavailable(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_file_shorter_than_validated_fails_without_a_response() {
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    let (r, scp) = store(Plan::default(), &f[..f.len() - 1], &item).await;
+    assert!(matches!(r, Err(UploadError::Io(_))), "{r:?}");
+    assert!(scp.stores().is_empty());
+}
+
+#[tokio::test]
+async fn a_silent_server_times_out_a_store() {
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    let scp = Scp::start(Plan {
+        silent: true,
+        ..Plan::default()
+    })
+    .await;
+    let b = backend(&scp, AE_TITLE, Duration::from_millis(300), 1 << 20);
+    let r = b.store(&mut &f[..], &item).await;
+    assert!(matches!(r, Err(UploadError::Timeout)), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_store_answered_by_another_message_is_a_protocol_error() {
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    for field in [0x8020, 0x8010, 0x0001] {
+        let plan = Plan {
+            store: Store::Field(field),
+            ..Plan::default()
+        };
+        let (r, _) = store(plan, &f, &item).await;
+        assert!(
+            matches!(r, Err(UploadError::Protocol(_))),
+            "{field:04X}: {r:?}"
         );
     }
 }
