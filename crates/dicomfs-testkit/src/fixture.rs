@@ -302,3 +302,64 @@ fn image(o: &mut InMemDicomObject, seed: u32) {
         PrimitiveValue::from(pixels),
     ));
 }
+
+/// Bytes of one frame of [`noise`].
+pub const FRAME_BYTES: usize = 512 * 512 * 2;
+
+/// A multi-frame secondary capture instance of `frames` frames of 512 × 512 16-bit noise.
+///
+/// Its UIDs are study `prefix`, series `prefix.1` and instance `prefix.1.n`. The noise does not
+/// compress, so transfer measurements do not depend on compression.
+pub fn noise(prefix: &str, n: u32, frames: u32) -> Vec<u8> {
+    let series = format!("{prefix}.1");
+    let mut o = InMemDicomObject::new_empty();
+    let mut put = |tag: Tag, vr: VR, v: PrimitiveValue| o.put(DataElement::new(tag, vr, v));
+    let text = |v: &str| PrimitiveValue::from(v);
+    let us = |v: u16| PrimitiveValue::from(v);
+    put(
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        text(uids::MULTI_FRAME_GRAYSCALE_WORD_SECONDARY_CAPTURE_IMAGE_STORAGE),
+    );
+    put(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        text(&format!("{series}.{n}")),
+    );
+    put(tags::STUDY_INSTANCE_UID, VR::UI, text(prefix));
+    put(tags::SERIES_INSTANCE_UID, VR::UI, text(&series));
+    put(tags::PATIENT_NAME, VR::PN, text("SPEED^TEST"));
+    put(tags::PATIENT_ID, VR::LO, text("SPEED"));
+    put(tags::STUDY_DATE, VR::DA, text("20240101"));
+    put(tags::MODALITY, VR::CS, text("OT"));
+    put(tags::INSTANCE_NUMBER, VR::IS, text(&n.to_string()));
+    put(tags::SAMPLES_PER_PIXEL, VR::US, us(1));
+    put(
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        text("MONOCHROME2"),
+    );
+    put(tags::NUMBER_OF_FRAMES, VR::IS, text(&frames.to_string()));
+    put(tags::ROWS, VR::US, us(512));
+    put(tags::COLUMNS, VR::US, us(512));
+    put(tags::BITS_ALLOCATED, VR::US, us(16));
+    put(tags::BITS_STORED, VR::US, us(16));
+    put(tags::HIGH_BIT, VR::US, us(15));
+    put(tags::PIXEL_REPRESENTATION, VR::US, us(0));
+    let len = FRAME_BYTES * usize::try_from(frames).expect("frame count fits in memory");
+    let mut state = u64::from(n) | 0x9E37_79B9_7F4A_7C15;
+    let pixels: Vec<u8> = (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    put(tags::PIXEL_DATA, VR::OW, PrimitiveValue::from(pixels));
+    let meta = FileMetaTableBuilder::new().transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN);
+    let f = o.with_meta(meta).expect("fixture metadata is complete");
+    let mut out = Vec::with_capacity(len + 1024);
+    f.write_all(&mut out).expect("writing to memory succeeds");
+    out
+}

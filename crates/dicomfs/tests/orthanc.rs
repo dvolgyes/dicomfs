@@ -3,27 +3,21 @@
 
 #![allow(clippy::missing_panics_doc)]
 
+mod common;
+
 use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
-use dicomfs::{Policy, Settings, Uploading};
-use dicomfs_core::{Backend, SystemClock, Upload, validate};
-use dicomfs_dicomweb::DicomWeb;
-use dicomfs_dimse::Dimse;
-use dicomfs_testkit::{
-    Archive,
-    contract::same_data_set,
-    fixture,
-    orthanc::{self, Orthanc},
-};
-use dicomfs_vfs::Options;
-use jiff::tz::TimeZone;
+use common::{dicomweb, dimse, settings};
+use dicomfs::Uploading;
+use dicomfs_core::{Backend, Upload, validate};
+use dicomfs_testkit::{Archive, contract::same_data_set, fixture, orthanc::Orthanc};
 
 fn files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -45,51 +39,6 @@ fn names(dir: &Path) -> Vec<String> {
         .collect();
     out.sort();
     out
-}
-
-fn settings(upload: Option<Uploading>) -> Settings {
-    Settings {
-        tree: Options {
-            limit: 100,
-            years: 2023..=2024,
-            tz: TimeZone::UTC,
-            mounted: SystemTime::now(),
-            yaml: None,
-        },
-        kernel_ttl: Duration::from_secs(1),
-        max_idle: 1000,
-        cache: Policy::default(),
-        disk: None,
-        clock: Arc::new(SystemClock),
-        upload,
-    }
-}
-
-fn dicomweb(server: &Orthanc) -> Arc<DicomWeb> {
-    let backend = DicomWeb::new(dicomfs_dicomweb::Config {
-        url: server.dicomweb().parse().expect("URL"),
-        token: None,
-        timeout: Duration::from_secs(30),
-        max_listing_bytes: 64 << 20,
-        allow_insecure_http: false,
-        ca: None,
-    })
-    .expect("loopback http is allowed");
-    Arc::new(backend)
-}
-
-fn dimse(server: &Orthanc) -> Arc<Dimse> {
-    let (host, port) = server.dimse();
-    let backend = Dimse::new(dicomfs_dimse::Config {
-        host,
-        port,
-        called: orthanc::AE_TITLE.into(),
-        calling: "DICOMFS".into(),
-        timeout: Duration::from_secs(30),
-        max_listing_bytes: 64 << 20,
-    })
-    .expect("valid configuration");
-    Arc::new(backend)
 }
 
 /// Asserts that pydicom reads every file of `paths`.

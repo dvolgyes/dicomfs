@@ -267,4 +267,8 @@ cargo nextest run --workspace --all-features
   `cargo nextest run --workspace --all-features --profile it -E 'test(/^it_/)'`.
 - Profile `fuzz` runs the slow property tests with damaged input:
   `PROPTEST_CASES=4000 cargo nextest run --workspace --all-features --profile fuzz`.
+- Profile `speed` measures uploads and downloads against Orthanc in docker, with each backend, through the mount and through the backend alone:
+  `cargo nextest run -p dicomfs --all-features --release --profile speed`.
+  It prints the speeds and fails only when a transfer is incomplete or wrong.
+  `DICOMFS_SPEED_FILES` (100 files of 512 KiB), `DICOMFS_SPEED_LARGE_MIB` (one file of 128 MiB) and `DICOMFS_SPEED_TRIALS` (3) change the load.
 - The mount tests need `/dev/fuse`.
