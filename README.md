@@ -274,6 +274,7 @@ cargo nextest run --workspace --all-features
   `PROPTEST_CASES=4000 cargo nextest run --workspace --all-features --profile fuzz`.
 - Profile `speed` measures uploads and downloads against Orthanc in docker, with each backend, through the mount and through the backend alone:
   `cargo nextest run -p dicomfs --all-features --release --profile speed`.
-  It prints the speeds and fails only when a transfer is incomplete or wrong.
-  `DICOMFS_SPEED_FILES` (100 files, with sizes spread on a log scale from 100 KiB to 2 MiB) and `DICOMFS_SPEED_TRIALS` (3) change the load.
+  It prints the median speed and the speed of each trial, and fails only when a transfer is incomplete or wrong.
+  `DICOMFS_SPEED_FILES` (500 files, with sizes spread on a log scale from 100 KiB to 2 MiB) and `DICOMFS_SPEED_TRIALS` (5) change the load.
+  One set of files must fit in the memory cache (512 MiB, about 800 files), else the second `cp -r` also downloads files from the server.
 - The mount tests need `/dev/fuse`.

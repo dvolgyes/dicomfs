@@ -4,7 +4,8 @@
 //! Need Docker, `/dev/fuse` and a release build; run in the `speed` profile. The tests check
 //! that every transfer is complete and correct, and print the speeds to stderr; they do not
 //! fail on a slow result. The file sizes spread evenly on a log scale from 100 KiB to 2 MiB.
-//! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load.
+//! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load. The second `cp -r` reads
+//! from the memory cache only while one set of files fits in it.
 
 #![allow(clippy::missing_panics_doc, clippy::print_stderr)]
 
@@ -48,8 +49,8 @@ impl Load {
             })
         };
         let load = Self {
-            files: get("DICOMFS_SPEED_FILES", 100),
-            trials: get("DICOMFS_SPEED_TRIALS", 3),
+            files: get("DICOMFS_SPEED_FILES", 500),
+            trials: get("DICOMFS_SPEED_TRIALS", 5),
         };
         assert!(
             load.files > 0 && load.trials > 0,
@@ -178,15 +179,18 @@ impl Report {
 
     fn render(&self, title: &str) -> String {
         let mut out = format!(
-            "\n{title}\nmedian [slowest, fastest] of each trial\n\n| Transfer | Files | MiB | MiB/s | files/s |\n| -- | --: | --: | -- | -- |\n"
+            "\n{title}\nmedian (each trial in order)\n\n| Transfer | Files | MiB | MiB/s | files/s |\n| -- | --: | --: | -- | -- |\n"
         );
         for r in &self.0 {
-            let mut secs = r.secs.clone();
-            secs.sort_by(f64::total_cmp);
-            let (lo, mid, hi) = (secs[secs.len() - 1], secs[secs.len() / 2], secs[0]);
+            let mut sorted = r.secs.clone();
+            sorted.sort_by(f64::total_cmp);
+            let mid = sorted[sorted.len() / 2];
             #[allow(clippy::cast_precision_loss)]
             let (mib, files) = (r.bytes as f64 / MIB, f64::from(r.files));
-            let rate = |n: f64| format!("{:.1} [{:.1}, {:.1}]", n / mid, n / lo, n / hi);
+            let rate = |n: f64| {
+                let each: Vec<String> = r.secs.iter().map(|s| format!("{:.1}", n / s)).collect();
+                format!("{:.1} ({})", n / mid, each.join(", "))
+            };
             let _ = writeln!(
                 out,
                 "| {} | {} | {mib:.0} | {} | {} |",
