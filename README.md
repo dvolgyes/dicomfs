@@ -1,8 +1,10 @@
 # dicomfs
 
 dicomfs is a FUSE filesystem for Linux.
-It shows the patients, studies, series and instances of a DICOM server as a read-only directory tree.
+It shows the patients, studies, series and instances of a DICOM server as a directory tree.
 It connects to the server through DICOMweb or DIMSE.
+The tree is read-only.
+With `--upload`, files that you write into the directory `upload/` are stored on the server.
 Normal tools such as `ls`, `cp`, `find`, `tar` and DICOM viewers can read the instances as `.dcm` files.
 
 ## Patient data warning
@@ -11,6 +13,9 @@ The mounted tree and the optional disk cache contain protected health informatio
 
 - Only the user who mounts the tree can access it.
   dicomfs does not set `allow_other`, directories have mode 0500, and files have mode 0400.
+  In `upload/`, directories have mode 0700 and files mode 0600.
+- The upload spool holds the content of open files in `upload/`, unencrypted.
+  It must be a directory that only you can access; the default, `$XDG_RUNTIME_DIR/dicomfs`, is in RAM on most systems.
 - The disk cache is not encrypted.
   Put it on an encrypted volume, or do not use it.
 - Plain `http` is refused for hosts other than the loopback interface, because patient data and the token would cross the network unencrypted.
@@ -54,6 +59,7 @@ target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 104 -
 - A file from a DIMSE peer has the data set and the transfer syntax that the peer sends, with a file meta group from dicomfs.
   So its bytes can differ from the bytes of the stored file.
 - With both `--dicomweb-url` and `--dimse-host`, dicomfs uses DICOMweb and logs that the DIMSE settings are unused.
+- For `--upload`, the peer must accept C-STORE from the AE title of dicomfs.
 
 ## Layout
 
@@ -66,6 +72,7 @@ target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 104 -
   studies/<StudyInstanceUID>/<SeriesInstanceUID>/<SOPInstanceUID>.dcm
   dates/<YYYY>/<MM>/<DD>/<study directory>/...
   query/<Key=Value,...>/<study directory>/...
+  upload/<your directories and files>          (only with --upload)
 ```
 
 - `<tag>` is the first 8 hexadecimal digits of the SHA-256 of the UID, or of the patient ID and its issuer.
@@ -113,6 +120,52 @@ With `--yaml`, each study directory contains `study.yaml`, each series directory
 The YAML text is lossy and is for people and tools that read text.
 `--yaml-bulk` sets how binary values such as pixel data show: as base64 text, as length and SHA-256, or not at all.
 
+## Upload
+
+With `--upload`, the mount has the directory `upload/`, and a DICOM Part 10 file written into it is stored on the server.
+Without `--upload`, the kernel refuses every write.
+
+```sh
+target/release/dicomfs mount ~/pacs --dicomweb-url https://pacs.example/dicom-web --upload
+mkdir -p ~/pacs/upload/batch1
+cp scan/*.dcm ~/pacs/upload/batch1/
+```
+
+- dicomfs stores a file when a writer closes it (or calls `fsync`), and `close` returns the error of a failed store.
+  `cp` and `rsync` report this error; a shell redirect (`>`) does not.
+- Before it sends anything, dicomfs checks that the file is complete Part 10 DICOM with valid UIDs.
+  Other files, empty files included, fail with `EINVAL`.
+- After a successful store, the file stays in `upload/`.
+  dicomfs keeps only its path and the UIDs of the instance; a read of the file fetches the instance from the server.
+  The instance shows in `studies/`, `patients/` and the other views at their next listing.
+  A listing that the kernel already holds can stay old for up to `--kernel-ttl`.
+- After a failed store, the file disappears from `upload/`, also when its path held an earlier instance.
+- A new write to a stored path stores again, and the path then shows the new instance.
+- `upload/` is held in memory only, and is empty after each mount.
+  The instances stay on the server.
+- `mkdir`, `rmdir`, `rm` and `mv` in `upload/` change only `upload/`.
+  dicomfs never deletes or renames anything on the server.
+- dicomfs does not check whether the server already has an instance.
+  The server decides; Orthanc, by default, answers success and keeps the copy that it stored first, so the path then reads that copy.
+- DICOMweb stores with STOW-RS.
+  DIMSE stores with C-STORE, in the transfer syntax of the file only; dicomfs does not transcode, and a peer that does not accept the syntax refuses the store.
+
+| Error of `close` or `fsync` | Cause |
+| -- | -- |
+| `EINVAL` | The file is not complete Part 10 DICOM |
+| `EFBIG` | The file is larger than `--upload-max-bytes` (a `write` fails with it too), or the server refused its size |
+| `EEXIST` | The server reported a duplicate SOP Instance UID |
+| `EACCES` | The server refused the credentials |
+| `ETIMEDOUT` | The server took no data, or gave no answer, within `--request-timeout` |
+| `EIO` | The server refused the instance or was not available |
+
+Other operations in `upload/` can fail with `EXDEV` (a rename to or from another view, so `mv` copies), `EPERM` (links and special files), `ENOTEMPTY` and `EINVAL` (invalid names).
+Changes outside `upload/` fail with `EROFS`.
+
+The content of open files is in the spool directory, `$XDG_RUNTIME_DIR/dicomfs` by default, which is a RAM disk on most systems.
+Each open file can use up to `--upload-max-bytes` of it.
+The design and its residual risks are in [docs/design/upload.md](docs/design/upload.md).
+
 ## Cache and staleness
 
 dicomfs keeps answers in memory, within `--memory-max` bytes.
@@ -151,7 +204,7 @@ It is off by default.
 | `--dicomweb-url URL` | none | Root of the DICOMweb service |
 | `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token (mode 0600) |
 | `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots; only you or root may write to the file |
-| `--request-timeout TIME` | 30s | Limit of one search (DIMSE: of each wait for a message), and of each wait for data during a retrieve |
+| `--request-timeout TIME` | 30s | Limit of one search (DIMSE: of each wait for a message), of each wait for data during a retrieve, and of each wait during a store |
 | `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response (DIMSE: of all matches of one C-FIND) |
 | `--allow-insecure-http` | off | Allows plain http to hosts other than loopback |
 | `--dimse-host HOST` | none | Host of the DIMSE peer; needs `--called-ae` |
@@ -175,6 +228,10 @@ It is off by default.
 | `--yaml` | off | Shows the YAML view |
 | `--yaml-bulk MODE` | base64 | `base64`, `summary` or `omit` |
 | `--yaml-max-inline SIZE` | 64MiB | Largest binary value written as base64 |
+| `--upload` | off | Shows `upload/`; without it the mount is read-only |
+| `--upload-spool DIR` | `$XDG_RUNTIME_DIR/dicomfs` | Directory of the content of open files in `upload/` (mode 0700) |
+| `--upload-max-bytes SIZE` | 1GiB | Largest file accepted in `upload/` |
+| `--upload-concurrency N` | 4 | Most files stored at a time |
 
 Times use units, such as `90s`, `5m`, `1h 30m` or `30d`.
 Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
@@ -191,7 +248,10 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
   It has no TLS.
   When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
   A retrieve first asks the peer for the SOP class of the instance, so it uses two associations.
-- dicomfs reads only; `upload/` is a design for a later version (see [docs/design/upload.md](docs/design/upload.md)).
+- Upload: a server that keeps its first copy of a SOP Instance UID reports success for a changed copy, and the path then reads the first copy.
+  A writer killed exactly between two DICOM elements can leave a valid but incomplete file, which dicomfs stores.
+  A slow store does not stop at Ctrl-C; it ends at its success, failure or timeout.
+  The spool can hold up to `--upload-concurrency` × `--upload-max-bytes` while stores run.
 
 ## Tests
 

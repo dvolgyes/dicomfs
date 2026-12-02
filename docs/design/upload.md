@@ -1,214 +1,188 @@
-# Design: `upload/` (phase 2)
+# Design: `upload/`
 
-Status: design only.
-Nothing in this document is implemented.
-Each spike below must have a recorded result before the increments that depend on it start.
+Status: implemented.
+This document replaces the earlier draft, which was written before the decisions below.
 
 ## Context
 
 dicomfs v1 shows a DICOM server as a read-only tree.
-Phase 2 adds `upload/`: a DICOM Part 10 file that a user copies into it is stored on the server, through the backend of the mount.
-
-Facts from the v1 code:
-
-- The mount uses `MountOption::RO` (`crates/dicomfs/src/mount.rs`).
-  The kernel therefore refuses every write before dicomfs sees it.
-- `Backend` (`crates/dicomfs-core/src/backend.rs`) has read operations only.
-- The cache tracks activity per scope (patient, study, series) in `crates/dicomfs-cache/src/activity.rs`.
-  A change in a scope also marks its parents active.
-- The read path holds a fetched instance in memory; v1 has no spool file.
-
-Facts from the protocols (to confirm in spike S6):
-
-- STOW-RS stores instances with `POST {root}/studies` and a `multipart/related; type="application/dicom"` body.
-  The response is a DICOM JSON object with `ReferencedSOPSequence` (0008,1199) and `FailedSOPSequence` (0008,1198) with `FailureReason` (0008,1197).
-  HTTP 200 means all stored, 202 means stored with warnings or partly failed, 409 means none stored.
-- C-STORE sends one instance on an association that has an accepted presentation context for its SOP class and transfer syntax.
-  Status 0000 is success, B000, B006 and B007 are warnings, A7xx is out of resources, and A9xx and Cxxx are failures.
-
-## Goals and non-goals
-
-Goals:
-
-1. `cp file.dcm <mnt>/upload/` stores the instance on the server, and `cp` reports a failure as a failed close.
-2. The stored instance shows in the tree at once, without waiting for a listing to expire.
-3. A file outside `upload/`, or a file that is not DICOM, is never sent to the server.
-4. The bytes of the data set reach the server unchanged.
-5. A mount without the upload flag stays read-only in the kernel, as in v1.
-
-Non-goals: changing or deleting instances on the server, transcoding, anonymization, folders inside `upload/`, and upload of DICOMDIR media sets.
+Phase 2 adds `upload/`: a DICOM Part 10 file that is written into it is stored on the server through the backend of the mount.
 
 ## Decisions
 
-### D1: Upload is opt-in, and only then is the mount writable
+These decisions come from the user (2026-12-02):
 
-`--upload` enables `upload/`.
-Without it, the mount keeps `MountOption::RO`, and `upload/` does not exist.
+1. `--upload` enables `upload/`.
+   Without the flag, the mount stays read-only in the kernel (`MountOption::RO`), and `upload/` does not exist.
+2. The server handles duplicates.
+   dicomfs stores every file unconditionally and does not first ask whether the instance exists.
+3. `upload/` is a namespace in memory only, and an unmount removes it.
+   It holds nested directories and, for each file, its path and the identity of the stored instance (Study, Series and SOP Instance UID).
+   The bytes stay on the server: a read of a stored entry fetches the instance from the server.
+4. After a successful store, the entry stays in `upload/`.
+   After a failed store, the operation returns the error and the entry is removed, also when it held an earlier instance.
+5. `mkdir`, `rmdir`, `rm` and `mv` in `upload/` change only the namespace.
+   dicomfs never deletes or renames anything on the server.
+6. A new write to a stored path stores again.
+   Success maps the path to the new instance, and failure removes the entry.
+7. Open files keep their content in a spool in RAM (`$XDG_RUNTIME_DIR/dicomfs`), with a limit of 1 GiB for each file.
 
-With `--upload`, the mount drops `MountOption::RO`.
-Each write callback then refuses every node outside `upload/` with `EROFS`: `create`, `mknod`, `mkdir`, `write`, `setattr`, `unlink`, `rmdir`, `rename`, `link`, `symlink`, and `open` with write access.
-One function, `writable(node) -> bool`, decides this for every callback.
-An E2E test checks each callback on a node of each view.
+## Design
 
-Alternative considered: a second mount point only for uploads, so that the browse tree keeps the kernel's read-only check.
-It is safer against a missed callback, but it needs a second mount and does not match the layout of the plan.
-The opt-in flag keeps the kernel check for every mount that does not upload, so the risk applies only where the user asks for uploads.
+### Namespace
 
-### D2: A file is stored when it is complete
+`dicomfs-vfs::upload::Uploads` holds the entries in an arena with stable ids.
+An entry has a parent, a name, and a kind: a directory with its children, or a file.
+A file holds a generation number, its stored instance with the time of the store, and flags for "changed" and "being stored".
+The generation increments at each write, truncate and store start.
+The result of a store applies only when the entry is still present and its generation did not change, so a newer write or an unlink wins over an older store.
 
-Each file in `upload/` is in one of these states:
+- The inode key of an entry is its id, so a rename does not change the inode number of anything.
+- A rename replaces a file target, and a directory target must be empty (`ENOTEMPTY`).
+  `RENAME_NOREPLACE` gives `EEXIST` when the target exists; `RENAME_EXCHANGE` and a move of a directory into itself give `EINVAL`.
+- A name must not be empty, `.` or `..`, must not contain `/` or NUL, and must be at most 255 bytes.
+  Other names give `EINVAL`.
+- `upload/` and its entries use an entry and attribute TTL of 0 in the kernel, so changes show at once.
+- `upload/` and its directories have mode 0700 and its files mode 0600.
+  Every other node keeps mode 0500 or 0400.
 
-| State | Meaning | Visible as |
-| -- | -- | -- |
-| `Writing` | at least one open handle can write | `upload/<name>` |
-| `Storing` | the store request runs | `upload/<name>` |
-| `Stored` | the server confirmed it | `upload/<name>` until it lingers out |
-| `Failed` | validation or the store failed | `upload/<name>` and `upload/.failed/<name>.error` |
+### Write and store
 
-A store starts at `flush` (each `close(2)` of a descriptor), when all these conditions hold:
+`crates/dicomfs/src/writes.rs` owns the content of open files and their stores.
 
-- The file has data that was not stored yet.
-- The file is a complete Part 10 file (D3).
-- No other handle of the file is open for writing.
+- Each open entry has an unnamed spool file (`O_TMPFILE`) in the spool directory.
+  dicomfs creates the directory with mode 0700 and refuses a directory that others can access.
+  The spool ends at the last release, so a stored entry without open handles holds no bytes.
+- `create`, and an open with `O_TRUNC`, start an empty spool.
+  dicomfs asks the kernel for `FUSE_ATOMIC_O_TRUNC`; without it the kernel truncates through `setattr`, which also works.
+- An open of a stored entry without `O_TRUNC` fills the spool from the server only when a read, a write or a size change needs the old content.
+  So `cp` onto a stored path never fetches.
+- `write` and `setattr(size)` mark the entry changed and enforce `--upload-max-bytes` (`EFBIG`).
+  `O_APPEND` writes go to the end of the spool.
+  `setattr` of times, mode and owner is accepted and has no effect, because `cp -p`, `rsync -t`, `mv` across filesystems and Python's `shutil.copy` need it.
+  `link`, `symlink` and `mknod` in `upload/` give `EPERM`.
+- Every operation on one entry holds the lock of that entry, so no byte changes between validation and the end of the store.
+- `flush` (each `close(2)` of a handle with write access) and `fsync` store a changed entry and return the error of a failed store.
+  An empty entry fails, so that an emptied stored file reports the error.
+  The last `release` stores an entry that is still changed, and removes an entry that has no successful store.
+  A failed entry stays until the last release, because the other handles of a forked or duplicated writer can still complete it.
+- At most `--upload-concurrency` stores run at a time.
+- After a successful store, the cache marks the instance as stored (see below), and the kernel forgets the attributes of the entry.
+- An entry that was unlinked while it is open behaves like an unlinked file: writes succeed and nothing is stored.
+- A rename between `upload/` and another view gives `EXDEV`, so `mv` copies, and the copy stores.
+- Every change outside `upload/` gives `EROFS`.
 
-`flush` then waits for the store, so its error reaches `close(2)`, and `cp` reports it.
-At `release` (the last close), a file that is not stored is validated and stored the same way; its error goes to `upload/.failed/<name>.error`, because the kernel discards `release` errors.
+### Validation
 
-Reasons:
+`dicomfs_core::validate` reads the spool before any request, within `--upload-max-bytes`.
+It needs these properties:
 
-- A shell redirect (`cmd > upload/x.dcm`) opens the file, and the shell closes its copy before the command writes.
-  That `flush` sees an empty file, and nothing is stored.
-- Descriptors that `dup` or `fork` share one handle.
-  The condition on other handles prevents a store while another handle still writes.
-- A writer that the kernel kills still gets a `flush`.
-  A file cut inside an element fails validation.
-  A file cut exactly at an element boundary is a valid but incomplete data set; spike S5 checks whether dicomfs can detect the exiting writer from `/proc/<pid>`.
-  If it cannot, this case is a residual risk (see Security), and the README states it.
+- the preamble and `DICM`, and a file meta group that parses;
+- a data set that parses to the end, with no bytes after it;
+- valid Study, Series and SOP Instance UIDs;
+- meta `MediaStorageSOPClassUID` and `MediaStorageSOPInstanceUID` equal to the values in the data set.
 
-After `Stored`, the entry stays for `--upload-linger` (default 30 s) after its last close.
-`rename`, `setattr` (times and mode) and `unlink` of the entry succeed in this time and change nothing on the server.
-rsync writes a temporary name, closes it, sets its times, and renames it; without the linger, the rename fails with `ENOENT`.
-A `write` to a `Stored` entry fails with `EBADF`, because the server already holds the instance.
+A file without these properties gives `EINVAL`, and nothing goes to the server.
+The values are untrusted: dicomfs uses them only as UIDs and cache keys.
 
-### D3: Validation before any request
+### The `Upload` trait
 
-dicomfs reads the file meta group and the data set up to Pixel Data, with a size bound, and checks:
+`dicomfs-core` defines `Upload::store(file, item) -> Result<Receipt, UploadError>`.
+`Backend` stays read-only; `DicomWeb`, `Dimse` and `FakeBackend` implement both traits.
 
-- The preamble and `DICM` are present, and the meta group parses.
-- `MediaStorageSOPClassUID` and `MediaStorageSOPInstanceUID` equal `SOPClassUID` and `SOPInstanceUID` in the data set.
-- `StudyInstanceUID`, `SeriesInstanceUID` and `SOPInstanceUID` pass `Uid::parse`.
-- The file is not larger than `--upload-max-bytes` (default 4 GiB); a larger write fails with `EFBIG`.
-- The data set parses to the end of the file, with no bytes after it.
+| `UploadError` | errno |
+| -- | -- |
+| `Exists` | `EEXIST` |
+| `Unauthorized` | `EACCES` |
+| `Timeout` | `ETIMEDOUT` |
+| `TooLarge` | `EFBIG` |
+| `Refused`, `Unavailable`, `Protocol`, `Io` | `EIO` |
 
-Validation reads the file; it never changes it.
-The result is the key (study, series, instance), the patient key, the SOP class and the transfer syntax.
-These values come from untrusted input; they are used only as UIDs and cache keys, never as paths.
+Messages and logs carry status codes and failure reasons, never values of the data set, and never the names of entries in `upload/`.
 
-### D4: A separate `Upload` interface
+**DICOMweb (STOW-RS).**
+dicomfs sends `POST {root}/studies` with a `multipart/related; type="application/dicom"` body of one part, streamed from the spool with its exact length.
+The store uses a client without a read timeout, because a read timeout ends an upload that takes longer than one timeout.
+Instead, a store fails when the server takes no data for one timeout, or gives no answer within one timeout after the last byte.
 
-```rust
-#[async_trait]
-pub trait Upload: Send + Sync + fmt::Debug {
-    /// Stores one Part 10 file. `file` reads from the start of the file.
-    async fn store(&self, file: &mut Source<'_>, item: &Item) -> Result<Receipt, UploadError>;
-}
-```
+- 200 is success, unless the response lists the instance as failed, or lists other stored instances but not this one.
+- 202 is success only when the instance is in `ReferencedSOPSequence`; warnings go to the log.
+- Failure reason 0111 (duplicate) is `Exists`.
+- 401 and 403 are `Unauthorized`, 413 is `TooLarge`, 408 and 504 are `Timeout`, 429 and 5xx are `Unavailable`, and other 4xx are `Refused`.
+- The response body has the same size limit as a search response.
+  dicomfs never follows a URL in the response.
 
-- `Source` is `dyn AsyncRead + Send + Unpin`, the read counterpart of the read path's `Sink`.
-- `Item` holds the validated values of D3.
-- `Receipt` holds the warnings of the server, as text without data-set values.
-- `UploadError` has `Exists`, `Refused(reason)`, `Unauthorized`, `Timeout`, `Unavailable`, `TooLarge` and `Protocol`.
-  It maps to errno: `EEXIST`, `EIO`, `EACCES`, `ETIMEDOUT`, `EIO`, `EFBIG`, `EIO`.
-- `Backend` stays read-only.
-  `DicomWeb` and `Dimse` implement both traits; `FakeBackend` implements both for tests.
-  A read-only consumer cannot store by mistake, because it holds only `Arc<dyn Backend>`.
+**DIMSE (C-STORE).**
+Each file gets an association of its own that proposes only the SOP class of the file in the transfer syntax of the file.
+The data set after the meta group goes as it is, in fragments that fit the PDU size of the server; dicomfs does not transcode.
+A server that does not accept this pair refuses the store.
+Each PDU write and the wait for the response have the timeout, so a long store that progresses does not time out.
 
-DICOMweb: one STOW-RS request per file, streamed from the spool file, with the same client, token and TLS settings as the reads.
-The response is parsed with a size limit; a 202 with the instance in `FailedSOPSequence` is a failure.
+- Status 0000 is success, and Bxxx is success with a warning.
+- 0111 is `Exists`, A7xx is `Unavailable`, and any other status is `Refused`.
 
-DIMSE: one association per file that proposes the SOP class of the file with its own transfer syntax only.
-The data set bytes after the meta group go out as they are.
-If the peer does not accept that transfer syntax, the store fails with `Refused`; dicomfs does not transcode.
+### Cache
 
-### D5: An existing instance is refused
+`CachedBackend::stored(item)` runs after each successful store.
+It drops every listing that can hold the instance (the instances of its series, the series of its study, the studies of its patient, and all global listings).
+It makes the series, the study and the patient active, and drops the cached content of the instance, because a new store of the same UID can change it.
+A listing whose request was in flight during the store is returned but not kept.
+The kernel can still show an old listing outside `upload/` for up to `--kernel-ttl`.
 
-Before a store, dicomfs lists the instances of the series.
-If the SOP Instance UID is present, the store fails with `EEXIST` and does not send the file.
-`--upload-replace` skips this check; the server's own policy then decides.
+## Evidence
 
-The check and the store are two requests, so another client can store the same instance in between.
-The server policy decides that case.
+Spike S5 recorded the FUSE callbacks of common tools (kernel 7.3.6, fuser 0.19):
 
-### D6: The tree shows a stored instance at once
+- `cp` creates with `O_TRUNC`, writes, flushes and releases.
+  `cp` onto an existing file opens with `O_TRUNC` when `FUSE_ATOMIC_O_TRUNC` is on.
+- A shell redirect flushes the still empty file before the first write.
+  bash ignores the close error of a redirect.
+- `rsync` writes a temporary file, sets its times and mode, and renames it onto the target.
+- `dd` creates without `O_TRUNC` and sets the size with `setattr`.
+- A forked or duplicated writer flushes partial content from each process, and releases once.
+- A writer killed during a write flushes the partial content and releases.
+- `cp` and `rsync` report close errors.
 
-`CachedBackend` gets `stored(&Item)`:
+Spike S6 recorded the answers of the pinned Orthanc image with its default configuration:
 
-- It marks the series, the study and the patient active, through the existing propagation.
-- It drops the cached instance listing of the series, the series listing of the study, the study listing of the patient, and all global listings.
-
-The FUSE layer then calls `inval_entry` for the affected directories that have an inode, so the kernel forgets the old listing.
-
-### D7: Spool
-
-Each file in `upload/` is an unnamed `O_TMPFILE` in a directory of mode 0700, so the kernel removes it on close or crash.
-The directory is `--upload-spool` (default `$XDG_RUNTIME_DIR/dicomfs`).
-`$XDG_RUNTIME_DIR` is often memory (tmpfs); `--upload-max-bytes` and `--upload-max-files` (default 16) bound it.
-A `create` beyond `--upload-max-files` fails with `ENOSPC`.
-At most `--upload-concurrency` stores (default 2) run at the same time; `flush` waits for a free slot.
+- STOW-RS of a new instance: 200.
+- STOW-RS of an instance that exists: 200, with the same answer; Orthanc keeps its first copy.
+- STOW-RS of a truncated file: 200, and Orthanc stores it.
+  So client validation is necessary.
+- STOW-RS of a text file: 400.
+- C-STORE of an instance that exists: success.
 
 ## Security
 
-Assets: patient data in the uploaded files; the integrity of the archive on the server; the local account.
-Trust boundaries: local writers → dicomfs (untrusted file content); dicomfs → server (a new write path); server responses → dicomfs.
-
-| Threat | Control | Verification (must fail without the control) |
+| Threat | Control | Verification |
 | -- | -- | -- |
-| A tool writes into the browse tree and changes the server | D1: kernel `RO` without `--upload`; `writable(node)` in every write callback | E2E: each write callback on each view gives `EROFS`, with and without `--upload` |
-| Editor swap files, partial files or other files reach the server | D2 completeness conditions; D3 validation before any request | E2E: shell redirect, killed writer cut inside an element, text file; the fake backend counts 0 stores |
-| An upload replaces an instance on the server | D5 existence check; replacement only with `--upload-replace` | Fake and Orthanc tests: second upload gives `EEXIST`, server content unchanged |
-| A hostile file exhausts memory or disk | D3 size bound; D7 file and byte limits; bounded parse up to Pixel Data | fuzz test of the validator; E2E `EFBIG` and `ENOSPC` |
-| A hostile file name or UID becomes a path | names in `upload/` pass `naming::component`; UIDs only as keys | proptest of names; a file with UID `../../x` is refused |
-| Other local users read uploads | no `allow_other`; `upload/` mode 0700, files 0600; spool `O_TMPFILE` in a 0700 directory | `stat` mode checks; spool directory permission refusal test |
-| Patient data in logs or error files | errors name the file and the status, never data-set values | log-capture test; `.error` content test |
-| The server answers with a huge or hostile STOW response | response size limit; parse failure is `Protocol` | wiremock: huge, malformed and wrong-type responses |
+| Writes reach the server through the browse tree | `RO` mount without `--upload`; one predicate for every changing callback; modes 0500 and 0400 outside `upload/` | unit tests of each changing operation for each view; mount tests for each errno |
+| A file that is not DICOM, or a partial file, reaches the server | validation before any request; empty entries fail; the entry lock covers validation and store | mount tests with text, truncated and empty files and with shell redirects; Orthanc test with a truncated file |
+| A hostile file uses too much memory or disk | bounded parse; `--upload-max-bytes`; unnamed spool files; `--upload-concurrency` | fuzz test of `validate`; `EFBIG` mount test |
+| Hostile names or UIDs become paths | name checks in `Uploads`; UIDs only as keys | property tests of names |
+| Other users read uploads | no `allow_other`; modes 0700 and 0600; private spool directory | mode tests; refusal of a spool that others can access |
+| Patient data in logs or errors | errors carry status codes and reasons; logs carry inode numbers, not names | review of messages |
+| A hostile STOW-RS response | size limit; a parse failure is `Protocol`; no URL is followed | wiremock tests with large, malformed and unexpected responses |
 
-Residual risks (owner: the user):
+No new cryptography.
+The multipart boundary comes from the random keys of the standard library hasher; only the framing depends on it.
 
-- A file cut exactly at an element boundary by a killed writer passes validation, unless spike S5 finds a reliable check.
-- The existence check of D5 is not atomic with the store.
-- DIMSE stores have no encryption and no authentication beyond AE titles, as for reads.
-- The spool in `$XDG_RUNTIME_DIR` can use memory up to `--upload-max-bytes` × `--upload-max-files`.
+## Residual risks
 
-Cryptography: none new.
-STOW-RS uses the existing rustls client.
+The user owns these risks.
 
-## Spikes
+- A server that keeps its first copy of a SOP Instance UID, such as Orthanc by default, reports success for a changed copy.
+  The path then reads the first copy.
+- A writer killed exactly at an element boundary can leave a valid but incomplete data set, which dicomfs stores.
+- DIMSE has no TLS.
+- The spool can hold up to `--upload-concurrency` × `--upload-max-bytes` while stores run, and more when many writers have files open.
+- A STOW-RS store measures the wait for the answer from the moment the last byte leaves dicomfs, not from the moment the server has it.
+  Data in the socket buffers (up to tens of MiB on Linux) must reach the server within that timeout.
+- A slow store does not react to `FUSE_INTERRUPT`; Ctrl-C waits for the store or its timeout.
+- The kernel can show an old listing outside `upload/` for up to `--kernel-ttl` after a store.
 
-| ID | Unknown | Probe | Falsifier → fallback |
-| -- | -- | -- | -- |
-| S5 | `flush` and `release` order, counts and process for `cp`, `cp -r`, `rsync` (temp name, `utimensat`, rename), shell redirect, Python `shutil.copy`, `mv` from another filesystem, `dd`, and a writer killed with SIGKILL; which tools report a `close(2)` error; whether `/proc/<pid>` shows an exiting writer during its `flush` | throwaway FUSE filesystem that logs each callback and fails `flush` on request | A tool ignores close errors → document it; `.failed/` remains the only report. No exit signal → the residual risk stays. |
-| S6 | Orthanc STOW-RS response bodies for success, duplicate and unknown SOP class; C-STORE status for a duplicate; Orthanc `OverwriteInstances` default | requests against the pinned Orthanc image | Responses differ from the standard → adapt the parser and record the difference. |
+## Verification
 
-## Increments
-
-Each increment ends with `pre-commit run --all` green and one atomic commit.
-
-| # | Increment | Observable outcome / check | Depends on |
-| -- | -- | -- | -- |
-| U0 | Spikes S5 and S6 | each spike has a recorded observation against its falsifier | v1 |
-| U1 | `Upload`, `Source`, `Item`, `Receipt`, `UploadError` in `dicomfs-core`; validator (D3) with fuzz target; `FakeBackend` store | validator unit tests and fuzz; fake store round trip | U0 |
-| U2 | STOW-RS in `dicomfs-dicomweb` | wiremock: 200, 202 with failure, 409, 401, 413, timeout, huge and malformed bodies | U1 |
-| U3 | C-STORE in `dicomfs-dimse` | scripted SCP: success, warning, failure statuses, refused transfer syntax, abort | U1 |
-| U4 | `CachedBackend::stored` (D6) | FakeClock tests: listings drop, scopes become active, parents follow | U1 |
-| U5 | FUSE: `--upload`, `writable(node)`, spool, states of D2, linger, `.failed/`, kernel invalidation, limits | E2E with the fake backend: tool matrix of S5, refusals, limits, modes, immediate visibility | U0, U1, U4 |
-| U6 | Orthanc tests and README | upload through the mount with each backend, then fetch with the other backend and compare data sets; duplicate refusal | U2, U3, U5 |
-
-U2, U3 and U4 are independent of each other.
-
-## Decisions for the user
-
-These choices change behavior that other people see; the design uses the first option of each until the user decides.
-
-1. Existing instances: refuse with `EEXIST` (recommended), or leave the decision to the server.
-2. After success: the file lingers 30 s and then goes away (recommended), or it stays until the user removes it.
-3. Upload is a per-mount opt-in flag (recommended), or `upload/` is always present.
+- Default test profile: the namespace (unit and property tests), the store lifecycle through a kernel mount with the fake backend (the tool matrix of S5, failures, overwrite, concurrency, limits), STOW-RS against wiremock and a slow TCP server, and C-STORE against a scripted SCP.
+- Profile `it`: with each backend, a copy into `upload/` of a mount over Orthanc stays listed, reads back, shows in `studies/`, reads the same through the other backend, and pydicom reads it.
+  A changed copy with the same UIDs succeeds and reads the first copy, a truncated file fails before any request, and a remount has an empty `upload/` and keeps the study.
