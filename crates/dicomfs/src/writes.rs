@@ -29,11 +29,14 @@ use dicomfs_core::{Item, Upload, identify, validate};
 use dicomfs_vfs::{Node, Tree};
 use fuser::Errno;
 use tokio::{
-    io::AsyncSeekExt,
+    io::{AsyncSeekExt, BufReader},
     sync::{Mutex as Lock, Semaphore},
 };
 
 use crate::errno::{errno, invalid, io, rejected};
+
+/// Bytes of the spool read at a time while a file is sent. The senders take smaller parts.
+const READ_AHEAD: usize = 1 << 20;
 
 /// Where and how the files written to `upload/` are stored.
 #[derive(Debug, Clone)]
@@ -266,8 +269,9 @@ impl Writes {
             tracing::warn!(ino, error = %e, "refused a file in upload/ before sending it");
             invalid(&e)
         })?;
-        let mut src = tokio::fs::File::from_std(f.try_clone().map_err(|e| io(&e))?);
-        src.rewind().await.map_err(|e| io(&e))?;
+        let mut file = tokio::fs::File::from_std(f.try_clone().map_err(|e| io(&e))?);
+        file.rewind().await.map_err(|e| io(&e))?;
+        let mut src = BufReader::with_capacity(READ_AHEAD, file);
         match self.to.store(&mut src, &item).await {
             Ok(r) => {
                 for w in &r.warnings {
