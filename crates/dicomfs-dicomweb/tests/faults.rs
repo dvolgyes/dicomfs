@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use dicomfs_core::{Backend, BackendError, InstanceKey, PatientKey, PatientQuery, StudyQuery, Uid};
+use dicomfs_core::{
+    Backend, BackendError, Field, InstanceKey, PatientKey, PatientQuery, StudyQuery, Uid,
+};
 use dicomfs_dicomweb::{Config, DicomWeb, Token};
 use serde_json::{Value, json};
 use wiremock::{
@@ -343,5 +345,30 @@ async fn scoped_listings_fill_parent_uids_and_treat_unknown_parents_as_empty() {
             .await
             .expect("empty"),
         []
+    );
+}
+
+#[tokio::test]
+async fn patterns_reach_the_server_encoded_and_its_matches_stand() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dicom-web/studies"))
+        .respond_with(search(&[study(1, "P1", "20240301")]))
+        .mount(&server)
+        .await;
+    let hostile = "A&B=C#D E?*+%20";
+    let mut q = StudyQuery::all(100);
+    q.patterns.insert(Field::StudyDescription, hostile.into());
+    q.patterns.insert(Field::Modality, "CT".into());
+    let found = backend(&server).studies(&q).await.expect("studies");
+    assert_eq!(found.items.len(), 1, "the server decides patterns");
+    let r = &requests(&server).await[0];
+    assert_eq!(query(r, "StudyDescription").as_deref(), Some(hostile));
+    assert_eq!(query(r, "ModalitiesInStudy").as_deref(), Some("CT"));
+    assert_eq!(query(r, "B"), None, "no parameter is injected");
+    let raw = r.url.query().expect("a query");
+    assert!(
+        raw.contains("StudyDescription=A%26B%3DC%23D+E%3F*%2B%2520"),
+        "{raw}"
     );
 }

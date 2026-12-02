@@ -9,7 +9,9 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
-    Anchor, Attr, Content, Entry, Kind, Node, naming, time,
+    Anchor, Attr, Content, Entry, Kind, Node,
+    filter::Filter,
+    naming, time,
     yaml::{self, Yaml},
 };
 
@@ -48,6 +50,7 @@ impl Tree {
             Node::Root => vec![
                 self.fixed("dates", Node::Dates),
                 self.fixed("patients", Node::Patients),
+                self.fixed("query", Node::Query),
                 self.fixed("studies", Node::Studies),
             ],
             Node::Patients => {
@@ -95,9 +98,16 @@ impl Tree {
                 };
                 self.studies(dir, &q, &Anchor::Day(*d)).await?
             }
+            Node::Filter(f) => match Filter::parse(f) {
+                Some(q) => {
+                    self.studies(dir, &q.query(self.opts.limit), &Anchor::Query(f.clone()))
+                        .await?
+                }
+                None => Vec::new(),
+            },
             Node::Study(a, uid) => self.series(a, uid).await?,
             Node::Series(a, study, series) => self.instances(a, study, series).await?,
-            Node::Instance(..) | Node::Yaml(_) | Node::Truncated(_) => Vec::new(),
+            Node::Query | Node::Instance(..) | Node::Yaml(_) | Node::Truncated(_) => Vec::new(),
         };
         out.sort_by(|x, y| x.name.cmp(&y.name));
         out.dedup_by(|x, y| x.name == y.name);
@@ -106,8 +116,12 @@ impl Tree {
 
     /// The entry called `name` in `dir`, if it exists.
     ///
-    /// In `studies/` any study UID resolves, also one beyond the listing limit.
+    /// In `studies/` any study UID resolves, also one beyond the listing limit. In `query/`
+    /// any valid filter name resolves, without a server call.
     pub async fn lookup(&self, dir: &Node, name: &str) -> Result<Option<Entry>, BackendError> {
+        if *dir == Node::Query {
+            return Ok(Filter::parse(name).map(|_| self.fixed(name, Node::Filter(name.into()))));
+        }
         if *dir == Node::Studies && name != TRUNCATED {
             let Ok(uid) = Uid::parse(name) else {
                 return Ok(None);
@@ -170,6 +184,7 @@ impl Tree {
     pub async fn attr(&self, node: &Node) -> Result<Option<Attr>, BackendError> {
         match node {
             Node::Root => Ok(Some(dir_attr(self.opts.mounted))),
+            Node::Filter(f) => Ok(Filter::parse(f).map(|_| dir_attr(self.opts.mounted))),
             Node::Study(Anchor::Uid, uid) => Ok(self
                 .study(uid)
                 .await?
@@ -310,7 +325,7 @@ impl Tree {
     fn study_entry(&self, a: &Anchor, s: &Study) -> Entry {
         let name = match a {
             Anchor::Uid => s.uid.to_string(),
-            Anchor::Patient(_) | Anchor::Day(_) => {
+            Anchor::Patient(_) | Anchor::Day(_) | Anchor::Query(_) => {
                 let date = naming::component(s.at.date.as_deref().unwrap_or("NODATE"));
                 let desc = s
                     .description
@@ -331,7 +346,7 @@ impl Tree {
     fn series_entry(&self, a: &Anchor, st: &Study, s: &Series) -> Entry {
         let name = match a {
             Anchor::Uid => s.uid.to_string(),
-            Anchor::Patient(_) | Anchor::Day(_) => {
+            Anchor::Patient(_) | Anchor::Day(_) | Anchor::Query(_) => {
                 let modality = naming::component(s.modality.as_deref().unwrap_or("OT"));
                 let number = s.number.map_or_else(|| "NA".to_owned(), |n| n.to_string());
                 let desc = s
@@ -363,7 +378,7 @@ impl Tree {
         let uid = &i.key.instance;
         let name = match a {
             Anchor::Uid => format!("{uid}.dcm"),
-            Anchor::Patient(_) | Anchor::Day(_) => {
+            Anchor::Patient(_) | Anchor::Day(_) | Anchor::Query(_) => {
                 format!("{:05}_{uid}.dcm", i.number.unwrap_or(0))
             }
         };

@@ -113,12 +113,7 @@ impl Backend for FakeBackend {
 
     async fn studies(&self, q: &StudyQuery) -> Result<Listing<Study>, BackendError> {
         let studies = self.enter(Op::Studies).await?.studies();
-        let matching = studies
-            .into_iter()
-            .filter(|s| q.uid.as_ref().is_none_or(|u| *u == s.uid))
-            .filter(|s| q.patient.as_ref().is_none_or(|p| *p == s.patient))
-            .filter(|s| q.dates.is_none_or(|r| r.matches(s.at.date.as_deref())))
-            .collect();
+        let matching = studies.into_iter().filter(|s| q.accepts(s)).collect();
         Ok(limited(matching, q.limit))
     }
 

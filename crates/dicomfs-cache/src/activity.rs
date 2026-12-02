@@ -29,9 +29,11 @@ pub(crate) enum Class {
 }
 
 impl Key {
-    /// The scope whose children this answer lists, if any.
+    /// The scope whose children this answer lists, if any. A study query with patterns lists
+    /// no scope.
     pub(crate) fn children(&self) -> Option<Scope> {
         match self {
+            Key::Studies(q) if !q.patterns.is_empty() => None,
             Key::Studies(q) => match (&q.uid, &q.patient, &q.dates) {
                 (None, Some(p), None) => Some(Scope::Patient(p.clone())),
                 _ => None,
@@ -42,8 +44,10 @@ impl Key {
         }
     }
 
+    /// How long this answer stays valid. A study query with patterns is global.
     pub(crate) fn class(&self) -> Class {
         match self {
+            Key::Studies(q) if !q.patterns.is_empty() => Class::Global,
             Key::Studies(q) => match (&q.uid, &q.patient, &q.dates) {
                 (Some(uid), _, _) => Class::Scoped(Scope::Study(uid.clone())),
                 (None, Some(p), None) => Class::Scoped(Scope::Patient(p.clone())),
@@ -287,5 +291,24 @@ mod tests {
         assert!(!a.quiet(&s, HOUR, T0 + HOUR), "counts alone are no listing");
         a.counted(&s, (Some(1), Some(5)), T0);
         assert_eq!(a.version(&s), 1);
+    }
+
+    #[test]
+    fn a_patterned_study_query_is_global_even_for_one_patient() {
+        let mine = dicomfs_core::StudyQuery {
+            patient: Some(patient()),
+            ..dicomfs_core::StudyQuery::all(10)
+        };
+        assert!(matches!(
+            Key::Studies(mine.clone()).class(),
+            Class::Scoped(_)
+        ));
+        let mut patterned = mine;
+        patterned
+            .patterns
+            .insert(dicomfs_core::Field::Modality, "CT".into());
+        let key = Key::Studies(patterned);
+        assert!(matches!(key.class(), Class::Global));
+        assert_eq!(key.children(), None);
     }
 }

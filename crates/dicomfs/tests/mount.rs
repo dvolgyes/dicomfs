@@ -166,7 +166,10 @@ fn in_dates(k: &InstanceKey) -> bool {
 #[test]
 fn every_view_reaches_every_instance() {
     let Some(m) = mounted(100) else { return };
-    assert_eq!(names(m.dir.path()), ["dates", "patients", "studies"]);
+    assert_eq!(
+        names(m.dir.path()),
+        ["dates", "patients", "query", "studies"]
+    );
     let a = Archive::standard();
     for view in ["patients", "studies", "dates"] {
         let mut found: Vec<Vec<u8>> = files(&m.path(view))
@@ -551,5 +554,41 @@ fn yaml_files_read_through_the_mount() {
         fs::read_to_string(study)
             .expect("read")
             .contains(k.series.as_str())
+    );
+}
+
+#[test]
+fn query_names_list_the_matching_studies() {
+    let Some(m) = mounted(100) else { return };
+    assert_eq!(names(&m.path("query")), Vec::<String>::new());
+    let a = Archive::standard();
+    let ct = [1, 3].map(fixture::study_uid);
+    let mut found: Vec<Vec<u8>> = files(&m.path("query/Modality=CT"))
+        .iter()
+        .map(|p| fs::read(p).expect("read"))
+        .collect();
+    let mut expected: Vec<Vec<u8>> = a
+        .keys()
+        .iter()
+        .filter(|k| ct.contains(&k.study.as_str().to_owned()))
+        .map(|k| a.content(k).expect("content").to_vec())
+        .collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+    assert_eq!(
+        names(&m.path("query/PatientName=DOE^J*,StudyDate=20230610")).len(),
+        1
+    );
+    for bad in ["query/CT", "query/Bogus=1", "query/StudyDate=2024"] {
+        assert_eq!(
+            errno(fs::metadata(m.path(bad))),
+            Some(Errno::ENOENT),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        errno(fs::create_dir(m.path("query/new"))),
+        Some(Errno::EROFS)
     );
 }

@@ -22,6 +22,9 @@ pub(crate) fn studies(url: &mut Url, q: &StudyQuery) {
     if let Some(r) = q.dates {
         p.append_pair("StudyDate", &format!("{}-{}", da(r.first), da(r.last)));
     }
+    for (f, pattern) in &q.patterns {
+        p.append_pair(f.keyword(), pattern);
+    }
 }
 
 /// Adds an attribute list to `url`.
@@ -95,7 +98,7 @@ pub(crate) fn fill(o: &mut InMemDicomObject, tag: Tag, uid: &Uid) {
 #[cfg(test)]
 mod tests {
     use dicom_dictionary_std::tags;
-    use dicomfs_core::{DateRange, PatientKey, attributes};
+    use dicomfs_core::{DateRange, Field, PatientKey, attributes};
     use jiff::civil::date;
 
     use super::*;
@@ -119,6 +122,7 @@ mod tests {
                 first: date(2024, 3, 1),
                 last: date(2024, 3, 31),
             }),
+            patterns: [(Field::PatientName, "DOE*&x".to_owned())].into(),
             limit: 5,
         };
         studies(&mut url, &q);
@@ -130,6 +134,7 @@ mod tests {
         assert!(p.contains(&("includefield".into(), "0020000D".into())));
         assert!(p.contains(&("PatientID".into(), "A&B=#\\/ C".into())));
         assert!(p.contains(&("IssuerOfPatientID".into(), "X?".into())));
+        assert!(p.contains(&("PatientName".into(), "DOE*&x".into())));
         assert!(p.contains(&("StudyDate".into(), "20240301-20240331".into())));
         assert!(p.contains(&("StudyInstanceUID".into(), "1.2.3".into())));
         assert!(!url.as_str().contains("A&B"), "{url}");

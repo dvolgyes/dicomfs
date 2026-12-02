@@ -8,5 +8,5 @@ mod uid;
 
 pub use backend::{Backend, BackendError, BackendId, Clock, Sink, SystemClock};
 pub use model::{Instance, InstanceKey, Listing, Moment, Patient, PatientKey, Series, Study};
-pub use query::{DateRange, PatientQuery, StudyQuery};
+pub use query::{DateRange, Field, PatientQuery, StudyQuery};
 pub use uid::{Uid, UidError};

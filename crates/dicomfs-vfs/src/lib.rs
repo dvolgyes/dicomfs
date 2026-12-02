@@ -3,6 +3,7 @@
 //! The tree maps [`Node`]s to entries, attributes and content over a
 //! [`Backend`](dicomfs_core::Backend). It does not cache; caching is a backend decorator.
 
+pub mod filter;
 pub mod naming;
 mod node;
 pub mod time;

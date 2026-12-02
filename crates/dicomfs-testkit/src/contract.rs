@@ -4,8 +4,8 @@
 //! because servers return them in any order.
 
 use dicomfs_core::{
-    Backend, BackendError, DateRange, InstanceKey, Patient, PatientKey, PatientQuery, StudyQuery,
-    Uid,
+    Backend, BackendError, DateRange, Field, InstanceKey, Patient, PatientKey, PatientQuery,
+    StudyQuery, Uid,
 };
 use jiff::civil::date;
 
@@ -17,6 +17,7 @@ const ALL: usize = 10_000;
 pub async fn run(b: &dyn Backend, a: &Archive) {
     patients(b, a).await;
     studies(b, a).await;
+    patterns(b).await;
     hierarchy(b, a).await;
     fetch(b, a).await;
 }
@@ -96,6 +97,58 @@ async fn studies(b: &dyn Backend, a: &Archive) {
     let five = fixture_uids(&[5]);
     assert_eq!(uids(by_uid(&five[0])).await, (five, false));
     assert_eq!(uids(by_uid("2.25.999")).await, (vec![], false));
+}
+
+type Conditions = &'static [(Field, &'static str)];
+
+/// Patterns in the forms that every server matches alike: exact case, `*` and `?`.
+async fn patterns(b: &dyn Backend) {
+    let select = async |conditions: &[(Field, &str)], dates| {
+        let mut q = StudyQuery {
+            dates,
+            ..StudyQuery::all(ALL)
+        };
+        for (f, p) in conditions {
+            q.patterns.insert(*f, (*p).to_owned());
+        }
+        let mut ids: Vec<String> = b
+            .studies(&q)
+            .await
+            .expect("studies")
+            .items
+            .iter()
+            .map(|s| s.uid.to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let cases: [(Conditions, &[u32]); 7] = [
+        (&[(Field::Modality, "CT")], &[1, 3]),
+        (&[(Field::Modality, "SR")], &[1]),
+        (&[(Field::PatientName, "DOE^J*")], &[1, 2, 3]),
+        (&[(Field::PatientName, "DOE^JO?N")], &[1, 2]),
+        (&[(Field::PatientId, "P00*")], &[1, 2, 3, 4, 5]),
+        (&[(Field::AccessionNumber, "ACC2")], &[2]),
+        (
+            &[(Field::StudyDescription, "*CT"), (Field::PatientId, "P001")],
+            &[1, 3],
+        ),
+    ];
+    for (conditions, expected) in cases {
+        assert_eq!(
+            select(conditions, None).await,
+            fixture_uids(expected),
+            "{conditions:?}"
+        );
+    }
+    let year = DateRange {
+        first: date(2024, 1, 1),
+        last: date(2024, 12, 31),
+    };
+    assert_eq!(
+        select(&[(Field::Modality, "CT")], Some(year)).await,
+        fixture_uids(&[1])
+    );
 }
 
 async fn hierarchy(b: &dyn Backend, a: &Archive) {

@@ -283,6 +283,7 @@ impl Backend for DicomWeb {
 
     /// The server matches first; the exact conditions are checked again here, because
     /// servers interpret wildcards in values and partial dates in their own ways.
+    /// Patterns are not checked again: their matching rules, such as case, are the server's.
     async fn studies(&self, q: &StudyQuery) -> Result<Listing<Study>, BackendError> {
         let mut url = self.url(&["studies"]);
         qido::studies(&mut url, q);

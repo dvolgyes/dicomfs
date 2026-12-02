@@ -15,6 +15,8 @@ pub enum Anchor {
     Uid,
     /// `dates/<YYYY>/<MM>/<DD>/`: descriptive names.
     Day(Date),
+    /// `query/<filter>/`, by the directory name as given: descriptive names.
+    Query(String),
 }
 
 /// A position in the tree.
@@ -24,9 +26,13 @@ pub enum Node {
     Patients,
     Studies,
     Dates,
+    /// `query/`: lists nothing; any valid filter name resolves.
+    Query,
     Year(i16),
     Month(i16, i8),
     Day(Date),
+    /// A `query/` directory, by its name as given, so that one filter has one name.
+    Filter(String),
     Patient(PatientKey),
     Study(Anchor, Uid),
     Series(Anchor, Uid, Uid),
@@ -75,7 +81,8 @@ impl Node {
     pub fn parent(&self) -> Option<Node> {
         Some(match self {
             Node::Root => return None,
-            Node::Patients | Node::Studies | Node::Dates => Node::Root,
+            Node::Patients | Node::Studies | Node::Dates | Node::Query => Node::Root,
+            Node::Filter(_) => Node::Query,
             Node::Year(_) => Node::Dates,
             Node::Month(y, _) => Node::Year(*y),
             Node::Day(d) => Node::Month(d.year(), d.month()),
@@ -83,6 +90,7 @@ impl Node {
             Node::Study(Anchor::Patient(p), _) => Node::Patient(p.clone()),
             Node::Study(Anchor::Uid, _) => Node::Studies,
             Node::Study(Anchor::Day(d), _) => Node::Day(*d),
+            Node::Study(Anchor::Query(f), _) => Node::Filter(f.clone()),
             Node::Series(a, study, _) => Node::Study(a.clone(), study.clone()),
             Node::Instance(a, k) => Node::Series(a.clone(), k.study.clone(), k.series.clone()),
             Node::Yaml(n) => match &**n {

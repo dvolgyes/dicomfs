@@ -90,7 +90,7 @@ fn series_name(head: &str, uid: &str) -> String {
 async fn root_lists_the_views() {
     let (_, t) = tree();
     let root = t.children(&Node::Root).await.expect("backend");
-    assert_eq!(names(&root), ["dates", "patients", "studies"]);
+    assert_eq!(names(&root), ["dates", "patients", "query", "studies"]);
     assert!(
         root.iter()
             .all(|e| e.attr.kind == Kind::Dir && e.attr.time == mounted())
@@ -331,7 +331,7 @@ async fn default_zone_applies_only_without_an_offset() {
 #[tokio::test]
 async fn every_entry_resolves_to_itself() {
     for (yaml, (_, t)) in [(false, tree()), (true, tree_yaml())] {
-        let mut pending = vec![Node::Root];
+        let mut pending = vec![Node::Root, Node::Filter("Modality=CT".into())];
         let (mut seen, mut described) = (0, 0);
         while let Some(dir) = pending.pop() {
             for e in t.children(&dir).await.expect("backend") {
@@ -492,4 +492,96 @@ async fn yaml_content_is_absent_while_the_view_is_off() {
     for op in [Op::Fetch, Op::Studies, Op::Series, Op::Instances] {
         assert_eq!(fake.calls(op), 0, "{op:?}");
     }
+}
+
+#[tokio::test]
+async fn query_names_select_studies_down_to_instances() {
+    let (_, t) = tree();
+    assert_eq!(t.children(&Node::Query).await.expect("backend"), []);
+    let select = async |name: &str| {
+        let dir = resolve(&t, &["query", name]).await;
+        assert_eq!(dir.node, Node::Filter(name.into()));
+        assert_eq!(dir.attr.kind, Kind::Dir);
+        names(&t.children(&dir.node).await.expect("backend"))
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let chest = study_name("20240301", "CHEST_CT", 1);
+    let brain = study_name("20240415", "BRAIN_MR", 2);
+    let abdomen = study_name("20230610", "ABDOMEN_CT", 3);
+    assert_eq!(
+        select("Modality=CT").await,
+        [abdomen.clone(), chest.clone()]
+    );
+    assert_eq!(select("Modality=SR").await, std::slice::from_ref(&chest));
+    assert_eq!(select("PatientName=DOE^J*").await.len(), 3);
+    assert_eq!(
+        select("PatientName=doe^jo?n").await,
+        [chest.clone(), brain.clone()]
+    );
+    assert_eq!(
+        select("AccessionNumber=ACC2").await,
+        std::slice::from_ref(&brain)
+    );
+    assert_eq!(select("StudyDescription=*CT").await.len(), 2);
+    assert_eq!(
+        select("StudyDate=20240101-20241231,PatientID=P001").await,
+        [chest.clone(), brain]
+    );
+    assert_eq!(
+        select("PatientID=P001,Modality=US").await,
+        Vec::<String>::new()
+    );
+
+    let ct = series_name("CT_2_AXIAL", "2.25.1000.1.1");
+    let file = resolve(
+        &t,
+        &[
+            "query",
+            "Modality=CT",
+            &chest,
+            &ct,
+            "00001_2.25.1000.1.1.1.dcm",
+        ],
+    )
+    .await;
+    let anchor = Anchor::Query("Modality=CT".into());
+    assert!(matches!(&file.node, Node::Instance(a, _) if *a == anchor));
+}
+
+#[tokio::test]
+async fn invalid_query_names_are_absent_without_a_server_call() {
+    let (fake, t) = tree();
+    let calls = || [Op::Patients, Op::Studies, Op::Series, Op::Instances].map(|o| fake.calls(o));
+    let before = calls();
+    for bad in [
+        "CT",
+        "Modality",
+        "Bogus=1",
+        "Modality=",
+        "StudyDate=2024",
+        TRUNCATED,
+    ] {
+        assert_eq!(
+            t.lookup(&Node::Query, bad).await.expect("backend"),
+            None,
+            "{bad}"
+        );
+        let node = Node::Filter(bad.into());
+        assert_eq!(t.attr(&node).await.expect("backend"), None, "{bad}");
+        assert_eq!(t.children(&node).await.expect("backend"), [], "{bad}");
+    }
+    assert_eq!(calls(), before);
+}
+
+#[tokio::test]
+async fn a_query_listing_stops_at_the_limit() {
+    let (_, t) = tree_with(1, TimeZone::UTC);
+    let dir = resolve(&t, &["query", "Modality=CT"]).await;
+    let listing = t.children(&dir.node).await.expect("backend");
+    assert_eq!(listing.len(), 2);
+    assert_eq!(listing[1].name, TRUNCATED);
+    let marker = resolve(&t, &["query", "Modality=CT", TRUNCATED]).await;
+    assert_eq!(marker.node.parent(), Some(dir.node));
 }
