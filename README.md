@@ -191,7 +191,7 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
   It has no TLS.
   When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
   A retrieve first asks the peer for the SOP class of the instance, so it uses two associations.
-- dicomfs reads only; `upload/` is a design for a later version.
+- dicomfs reads only; `upload/` is a design for a later version (see [docs/design/upload.md](docs/design/upload.md)).
 
 ## Tests
 
