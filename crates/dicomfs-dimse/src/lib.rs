@@ -110,7 +110,12 @@ impl Dimse {
         let assoc = tokio::time::timeout(c.timeout, assoc)
             .await
             .map_err(|_| BackendError::Timeout)?;
-        Ok(assoc.map(Channel::new))
+        let mut assoc = match assoc {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        assoc.inner_stream().set_nodelay(true)?;
+        Ok(Ok(Channel::new(assoc)))
     }
 
     /// Runs one C-FIND on its own association. See [`find::run`].
