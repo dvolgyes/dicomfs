@@ -6,6 +6,7 @@
 //! its own. The connection is not encrypted, and the only identity is the AE title: use DIMSE
 //! on trusted networks only. Errors and logs carry no patient data and no PDU content.
 
+mod classes;
 mod find;
 mod get;
 mod store;
@@ -23,6 +24,7 @@ use dicomfs_core::{
 };
 
 use crate::{
+    classes::{Classes, Counted},
     find::{Found, Level},
     wire::Channel,
 };
@@ -63,6 +65,7 @@ pub enum ConfigError {
 pub struct Dimse {
     id: BackendId,
     config: Config,
+    classes: Classes,
 }
 
 impl Dimse {
@@ -84,6 +87,7 @@ impl Dimse {
                 &format!("{}@{}:{}", config.called, config.host, config.port),
             ),
             config,
+            classes: Classes::default(),
         })
     }
 
@@ -167,6 +171,26 @@ impl Dimse {
             BackendError::Protocol("the server reported no valid SOP class for the instance".into())
         })
     }
+
+    /// A C-GET that offers the storage role for `class` in every known transfer syntax, so
+    /// that the server can send the stored encoding.
+    async fn retrieve(
+        &self,
+        key: &InstanceKey,
+        class: &Uid,
+        sink: &mut Sink<'_>,
+    ) -> Result<u64, BackendError> {
+        let mut options = ClientAssociationOptions::new()
+            .with_abstract_syntax(get::STUDY_ROOT)
+            .with_role_selection(class.as_str(), false, true);
+        for &ts in get::SYNTAXES {
+            options = options.with_presentation_context(class.as_str(), vec![ts]);
+        }
+        let mut ch = self.open(options).await?;
+        let r = get::run(&mut ch, key, sink).await;
+        ch.close(r.is_ok()).await;
+        r
+    }
 }
 
 fn title(ae: &str, role: &'static str) -> Result<(), ConfigError> {
@@ -236,24 +260,34 @@ impl Backend for Dimse {
             find::fill(o, tags::STUDY_INSTANCE_UID, study);
             find::fill(o, tags::SERIES_INSTANCE_UID, series);
         }
-        Ok(find::convert(&objects, attributes::instance))
+        let instances = find::convert(&objects, attributes::instance);
+        self.classes.remember(
+            instances
+                .iter()
+                .filter_map(|i| Some((i.key.instance.clone(), i.sop_class.clone()?))),
+        );
+        Ok(instances)
     }
 
-    /// A C-FIND for the SOP class, then a C-GET that offers the storage role for that class
-    /// in every known transfer syntax, so that the server can send the stored encoding. The
-    /// file meta group is written by dicomfs; the data set is the server's.
+    /// A C-GET for the SOP class that a listing or a store of this backend reported, else for
+    /// the class from a C-FIND. A remembered class that retrieves nothing is queried again,
+    /// unless the attempt timed out. The file meta group is written by dicomfs; the data set
+    /// is the server's.
     async fn fetch(&self, key: &InstanceKey, sink: &mut Sink<'_>) -> Result<u64, BackendError> {
-        let class = self.class(key).await?;
-        let mut options = ClientAssociationOptions::new()
-            .with_abstract_syntax(get::STUDY_ROOT)
-            .with_role_selection(class.as_str(), false, true);
-        for &ts in get::SYNTAXES {
-            options = options.with_presentation_context(class.as_str(), vec![ts]);
+        if let Some(class) = self.classes.get(&key.instance) {
+            let mut counted = Counted::new(sink);
+            match self.retrieve(key, &class, &mut counted).await {
+                Err(e) if counted.written == 0 && !matches!(e, BackendError::Timeout) => {
+                    tracing::debug!(error = %e, "a retrieve with the remembered SOP class failed");
+                    self.classes.forget(&key.instance);
+                }
+                r => return r,
+            }
         }
-        let mut ch = self.open(options).await?;
-        let r = get::run(&mut ch, key, sink).await;
-        ch.close(r.is_ok()).await;
-        r
+        let class = self.class(key).await?;
+        self.classes
+            .remember([(key.instance.clone(), class.clone())]);
+        self.retrieve(key, &class, sink).await
     }
 }
 

@@ -360,6 +360,117 @@ async fn a_wrong_or_second_instance_is_refused() {
     }
 }
 
+fn sent(data_set: InMemDicomObject) -> Get {
+    Get::Send {
+        data_set,
+        instance: INSTANCE.into(),
+        copies: 1,
+        status: 0,
+    }
+}
+
+fn listed(class: &str, instance: &str) -> InMemDicomObject {
+    InMemDicomObject::from_element_iter([
+        el(tags::SOP_CLASS_UID, VR::UI, class),
+        el(tags::SOP_INSTANCE_UID, VR::UI, instance),
+    ])
+}
+
+#[tokio::test]
+async fn a_listed_instance_is_fetched_without_a_class_query() {
+    let scp = Scp::start(Plan {
+        matches: class(),
+        get: sent(instance()),
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    dimse
+        .instances(&uid(STUDY), &uid(SERIES))
+        .await
+        .expect("listing");
+    let mut out = Vec::new();
+    dimse.fetch(&key(), &mut out).await.expect("fetch");
+    assert_eq!(&out[128..132], b"DICM");
+    let sent = scp.requests();
+    assert_eq!(sent.len(), 2, "the listing, then a C-GET");
+    assert!(sent[1].get(tags::SOP_CLASS_UID).is_none(), "a C-GET");
+}
+
+#[tokio::test]
+async fn a_stored_instance_is_fetched_without_a_class_query() {
+    let scp = Scp::start(Plan {
+        get: sent(instance()),
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 100);
+    dimse.store(&mut &f[..], &item).await.expect("store");
+    dimse.fetch(&key(), &mut Vec::new()).await.expect("fetch");
+    assert_eq!(scp.requests().len(), 1, "only the C-GET");
+}
+
+/// The listing names the wrong class for the instance; the class query that follows the
+/// failed C-GET gets the first match, which names the right one.
+#[tokio::test]
+async fn a_wrong_listed_class_falls_back_to_the_class_query() {
+    let scp = Scp::start(Plan {
+        matches: vec![
+            listed(uids::CT_IMAGE_STORAGE, "1.2.826.0.1.1.2.9"),
+            listed(uids::MR_IMAGE_STORAGE, INSTANCE),
+        ],
+        get: sent(instance()),
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    dimse
+        .instances(&uid(STUDY), &uid(SERIES))
+        .await
+        .expect("listing");
+    let mut out = Vec::new();
+    let n = dimse.fetch(&key(), &mut out).await.expect("fetch");
+    assert_eq!(n, out.len() as u64);
+    let file = dicom_object::OpenFileOptions::new()
+        .from_reader(&out[128..])
+        .expect("one Part 10 file");
+    assert_eq!(file.into_inner(), encoded(&instance()));
+    assert_eq!(
+        scp.requests().len(),
+        4,
+        "listing, failed C-GET, class query, C-GET"
+    );
+    dimse.fetch(&key(), &mut Vec::new()).await.expect("fetch");
+    assert_eq!(scp.requests().len(), 5, "the queried class is remembered");
+}
+
+#[tokio::test]
+async fn a_retrieve_that_wrote_data_is_not_repeated() {
+    let scp = Scp::start(Plan {
+        matches: class(),
+        get: Get::Send {
+            data_set: instance(),
+            instance: INSTANCE.into(),
+            copies: 2,
+            status: 0,
+        },
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    dimse
+        .instances(&uid(STUDY), &uid(SERIES))
+        .await
+        .expect("listing");
+    let err = dimse
+        .fetch(&key(), &mut Vec::new())
+        .await
+        .expect_err("a second instance");
+    assert!(matches!(err, BackendError::Protocol(_)), "{err:?}");
+    assert_eq!(scp.requests().len(), 2, "the listing and one C-GET");
+}
+
 /// A Part 10 file of [`instance`] with `pixels` bytes of pixel data in `ts`, and its item.
 fn upload(ts: &TransferSyntax, pixels: usize) -> (Vec<u8>, Item) {
     let mut o = instance();

@@ -44,7 +44,10 @@ impl Upload for Dimse {
         };
         let r = send(&mut ch, pc, file, item).await;
         ch.close(r.is_ok()).await;
-        outcome(r.map_err(upload)?)
+        let receipt = outcome(r.map_err(upload)?)?;
+        self.classes
+            .remember([(item.key.instance.clone(), item.class.clone())]);
+        Ok(receipt)
     }
 }
 

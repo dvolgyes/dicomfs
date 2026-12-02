@@ -255,7 +255,9 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
 - DIMSE: dicomfs uses the Study Root model only, and retrieves with C-GET only (no C-MOVE).
   It has no TLS.
   When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
-  A retrieve first asks the peer for the SOP class of the instance, so it uses two associations.
+  A retrieve needs the SOP class of the instance.
+  dicomfs remembers the class from its own listings and stores; for any other instance it first asks the peer, on a second association.
+  If a retrieve with a remembered class gets no data, dicomfs asks the peer for the class and retries once.
 - Upload: a server that keeps its first copy of a SOP Instance UID reports success for a changed copy, and the path then reads the first copy.
   Without `--verify-dcm-upload`, a file that is cut after its UIDs, for example by a killed writer, is sent, and a server that does not check it can store it; Orthanc stores such a file over STOW-RS.
   With the flag, only a cut exactly between two top-level DICOM elements passes, and copy tools, which write in large blocks, practically never make one.

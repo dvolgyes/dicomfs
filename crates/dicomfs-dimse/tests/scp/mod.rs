@@ -19,8 +19,6 @@ use dicom_ul::{
 use tokio::net::{TcpListener, TcpStream};
 
 pub(crate) const AE_TITLE: &str = "FAKE";
-const FIND: &str = "1.2.840.10008.5.1.4.1.2.2.1";
-const GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 /// Size of the P-DATA fragments of data sets, so that clients must join them.
 const FRAGMENT: usize = 64;
 
@@ -206,10 +204,13 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
                 copies,
                 status,
             } => {
-                let Some(store) = storage(&a) else {
+                let stored = text(data_set, tags::SOP_CLASS_UID);
+                let Some(store) = storage(&a, &stored) else {
+                    let last = response(0x8010, &class, 0xA702, false, &counts(0, 1));
+                    send(&mut a, pc, &last, None).await;
+                    release(&mut a).await;
                     return;
                 };
-                let stored = text(data_set, tags::SOP_CLASS_UID);
                 for _ in 0..*copies {
                     let rq = InMemDicomObject::command_from_element_iter([
                         el(tags::AFFECTED_SOP_CLASS_UID, VR::UI, stored.as_str()),
@@ -282,13 +283,13 @@ async fn release(a: &mut AsyncServerAssociation<TcpStream>) {
     }
 }
 
-/// The accepted presentation context for any storage class.
-fn storage(a: &AsyncServerAssociation<TcpStream>) -> Option<u8> {
+/// The accepted presentation context for the storage `class`.
+fn storage(a: &AsyncServerAssociation<TcpStream>, class: &str) -> Option<u8> {
     a.presentation_contexts()
         .iter()
         .find(|c| {
             c.reason == PresentationContextResultReason::Acceptance
-                && !matches!(c.abstract_syntax.trim_end_matches('\0'), FIND | GET)
+                && c.abstract_syntax.trim_end_matches('\0') == class
         })
         .map(|c| c.id)
 }
