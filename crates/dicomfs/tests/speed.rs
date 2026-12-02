@@ -5,7 +5,8 @@
 //! that every transfer is complete and correct, and print the speeds to stderr; they do not
 //! fail on a slow result. The file sizes spread evenly on a log scale from 100 KiB to 2 MiB.
 //! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load. The second `cp -r` reads
-//! from the memory cache only while one set of files fits in it.
+//! from the memory cache only while one set of files fits in it. Parallel transfers get the
+//! files in turn, so each gets the same mix of sizes.
 
 #![allow(clippy::missing_panics_doc, clippy::print_stderr)]
 
@@ -218,14 +219,24 @@ fn timed(c: &mut Command) -> Duration {
     took
 }
 
+/// Deals `items` to `n` hands in turn, so that each hand gets the same mix of sizes.
+fn deal<T: Clone>(items: &[T], n: usize) -> Vec<Vec<T>> {
+    let mut hands = vec![Vec::new(); n.min(items.len())];
+    for (i, x) in items.iter().enumerate() {
+        let h = i % hands.len();
+        hands[h].push(x.clone());
+    }
+    hands
+}
+
 /// Copies `sources` with `writers` parallel `cp` processes into the new directory `to`.
 fn copied(sources: &[PathBuf], writers: usize, to: &Path) -> Duration {
     fs::create_dir(to).expect("target directory");
-    let chunk = sources.len().div_ceil(writers);
+    let hands = deal(sources, writers);
     let start = Instant::now();
-    let children: Vec<_> = sources
-        .chunks(chunk)
-        .map(|c| cp(c, to).spawn().expect("cp runs"))
+    let children: Vec<_> = hands
+        .iter()
+        .map(|h| cp(h, to).spawn().expect("cp runs"))
         .collect();
     for mut c in children {
         assert!(c.wait().expect("cp ends").success(), "cp failed");
@@ -299,12 +310,12 @@ impl<B: Backend + Upload + 'static> Bench<B> {
 
     /// Stores the files of `s` through the backend alone, in `tasks` parallel tasks.
     fn store(&mut self, s: &Set, tasks: usize, what: &str) {
-        let chunk = s.files.len().div_ceil(tasks);
+        let hands = deal(&s.files, tasks);
         let start = Instant::now();
         self.rt.block_on(async {
             let mut all = JoinSet::new();
-            for c in s.files.chunks(chunk) {
-                let (b, files) = (self.b.clone(), c.to_vec());
+            for files in hands {
+                let b = self.b.clone();
                 all.spawn(async move {
                     for (_, _, f) in files {
                         let item = identify(Cursor::new(&f), u64::MAX).expect("a valid fixture");
@@ -320,12 +331,12 @@ impl<B: Backend + Upload + 'static> Bench<B> {
 
     /// Fetches the files of `s` through the backend alone, in `tasks` parallel tasks.
     fn fetch(&mut self, s: &Set, tasks: usize, what: &str) {
-        let chunk = s.files.len().div_ceil(tasks);
+        let hands = deal(&s.files, tasks);
         let start = Instant::now();
         let read = self.rt.block_on(async {
             let mut all = JoinSet::new();
-            for c in s.files.chunks(chunk) {
-                let (b, files) = (self.b.clone(), c.to_vec());
+            for files in hands {
+                let b = self.b.clone();
                 all.spawn(async move {
                     let mut read = Vec::new();
                     for (k, _, f) in files {
