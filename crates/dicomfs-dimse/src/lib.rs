@@ -6,8 +6,10 @@
 //! next operation with the same presentation contexts (see [`KEEP`]). A C-FIND or C-GET that
 //! fails on such an association runs once more on a new one, unless it timed out or already
 //! wrote data; a C-STORE never runs twice, because its file is read only once. Without
-//! [`Tls`], the connection is not encrypted, and the only identity is the AE title: use DIMSE
-//! on trusted networks only. Errors and logs carry no patient data and no PDU content.
+//! [`Tls`], the connection is not encrypted: use DIMSE on trusted networks only. Besides the
+//! AE title, dicomfs can claim an [`Identity`]; a passcode or token needs TLS to a host
+//! other than loopback, unless [`Config::allow_insecure`]. Errors and logs carry no patient
+//! data, no PDU content, and no secret.
 
 mod classes;
 mod find;
@@ -19,7 +21,7 @@ mod wire;
 
 pub use pool::KEEP;
 
-use std::{net::IpAddr, task::Poll, time::Duration};
+use std::{fmt, net::IpAddr, task::Poll, time::Duration};
 
 use async_trait::async_trait;
 use dicom_dictionary_std::tags;
@@ -42,6 +44,10 @@ use crate::{
 const MAX_RECORDS: usize = 1_000_000;
 /// Largest PDU that dicomfs accepts.
 const MAX_PDU: u32 = 128 << 10;
+/// Most bytes of the fields of an [`Identity`] together. The user information of the
+/// association request, which also holds other items, has at most 65535 bytes. A server can
+/// also refuse a request that is larger than its largest PDU, often 16 KiB.
+const MAX_IDENTITY: usize = 65_000;
 
 /// Settings of a DIMSE peer.
 #[derive(Debug, Clone)]
@@ -61,6 +67,10 @@ pub struct Config {
     pub keep: Duration,
     /// TLS settings; `None` connects without TLS.
     pub tls: Option<Tls>,
+    /// Identity that dicomfs claims in each association request.
+    pub identity: Option<Identity>,
+    /// Allows a passcode or token without TLS to a host other than loopback.
+    pub allow_insecure: bool,
 }
 
 /// TLS settings of the connection to the peer. The server certificate must hold the name of
@@ -71,6 +81,51 @@ pub struct Tls {
     pub ca: Option<Vec<u8>>,
     /// Certificate that the client shows when the server asks for one.
     pub client_cert: Option<ClientCert>,
+}
+
+/// User Identity Negotiation (PS3.7 D.3.3.7). The server is not asked to confirm it, and a
+/// server that ignores it accepts any identity. `Debug` hides the passcode and the token.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Identity {
+    User(String),
+    Password {
+        user: String,
+        password: String,
+    },
+    /// A JSON Web Token.
+    Jwt(String),
+}
+
+impl Identity {
+    fn secret(&self) -> bool {
+        !matches!(self, Self::User(_))
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        let fields: [&str; 2] = match self {
+            Self::User(u) => [u, ""],
+            Self::Password { user, password } if !password.is_empty() => [user, password],
+            Self::Password { .. } => return Err(ConfigError::Identity),
+            Self::Jwt(t) => [t, ""],
+        };
+        if fields[0].is_empty() || fields[0].len() + fields[1].len() > MAX_IDENTITY {
+            return Err(ConfigError::Identity);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::User(u) => f.debug_tuple("User").field(u).finish(),
+            Self::Password { user, .. } => f
+                .debug_struct("Password")
+                .field("user", user)
+                .finish_non_exhaustive(),
+            Self::Jwt(_) => f.write_str("Jwt(..)"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -93,6 +148,16 @@ pub enum ConfigError {
     ClientCert,
     #[error("cannot set up TLS: {0}")]
     Tls(String),
+    #[error(
+        "the DIMSE user name, passcode or token is empty, or they have more than {MAX_IDENTITY} \
+         bytes together"
+    )]
+    Identity,
+    #[error(
+        "a DIMSE passcode or token needs TLS to a host other than loopback; without TLS it \
+         crosses the network in clear"
+    )]
+    Insecure,
 }
 
 /// A DIMSE peer that supports Study Root C-FIND and C-GET, and C-STORE for uploads.
@@ -112,16 +177,26 @@ impl Dimse {
         }
         title(&config.called, "called")?;
         title(&config.calling, "calling")?;
+        let secret = match &config.identity {
+            Some(i) => {
+                i.check()?;
+                i.secret()
+            }
+            None => false,
+        };
         let tls = config
             .tls
             .as_ref()
             .map(|t| Connector::new(&config.host, t))
             .transpose()?;
         if tls.is_none() && !loopback(&config.host) {
-            tracing::warn!(
-                "DIMSE traffic is not encrypted and the server only knows the AE title of \
-                 dicomfs; use it on trusted networks only"
-            );
+            if secret && !config.allow_insecure {
+                return Err(ConfigError::Insecure);
+            }
+            tracing::warn!("DIMSE traffic is not encrypted; use it on trusted networks only");
+            if secret {
+                tracing::warn!("the DIMSE passcode or token crosses the network in clear");
+            }
         }
         Ok(Self {
             id: BackendId::new(
@@ -165,6 +240,14 @@ impl Dimse {
             .connection_timeout(c.timeout)
             .read_timeout(c.timeout)
             .write_timeout(c.timeout);
+        let options = match &c.identity {
+            Some(Identity::User(u)) => options.username(u.as_str()),
+            Some(Identity::Password { user, password }) => {
+                options.username_password(user.as_str(), password.as_str())
+            }
+            Some(Identity::Jwt(t)) => options.jwt(t.as_str()),
+            None => options,
+        };
         let address = (c.host.as_str(), c.port);
         let link = async {
             match &self.tls {
@@ -426,6 +509,8 @@ mod tests {
             max_listing_bytes: 1 << 20,
             keep: KEEP,
             tls: None,
+            identity: None,
+            allow_insecure: false,
         }
     }
 

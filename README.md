@@ -31,8 +31,10 @@ The mounted tree and the optional disk cache contain protected health informatio
   Put it on an encrypted volume, or do not use it.
 - Plain `http` is refused for hosts other than the loopback interface, because patient data and the credentials would cross the network unencrypted.
   `--allow-insecure-http` removes this protection.
-- Without `--dimse-tls`, DIMSE has no encryption, and the peer knows dicomfs only by its AE title.
+- Without `--dimse-tls`, DIMSE has no encryption.
   Use plain DIMSE on trusted networks only; dicomfs logs a warning for a host other than loopback.
+  A DIMSE password or token without `--dimse-tls` is refused for hosts other than loopback.
+  `--allow-insecure-dimse` removes this protection.
 - dicomfs does not log patient names or IDs.
   Error messages leave out the request URL, because its query can hold patient data.
   The startup log shows the service root URL.
@@ -120,13 +122,20 @@ target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 104 -
   So its bytes can differ from the bytes of the stored file.
 - With both `--dicomweb-url` and `--dimse-host`, dicomfs uses DICOMweb and logs that the DIMSE settings are unused.
 - For `--upload`, the peer must accept C-STORE from the AE title of dicomfs.
+- A peer that uses User Identity Negotiation gets the identity from the same flags and variables as DICOMweb.
+  `--username` gives a user name, with the password from `--password-file` or `DICOMFS_PASSWORD` when one is given.
+  Without `--username`, `--token-file` or `DICOMFS_TOKEN` gives a JSON Web Token.
+  `--token-command` is for DICOMweb only.
+  dicomfs does not ask the peer to confirm the identity; a peer that ignores it accepts any identity.
+  A peer that refuses the identity rejects the association, and does not say why.
+  A peer can refuse an association request that is larger than its largest PDU, often 16 KiB, so a long token can fail.
 - `--dimse-tls` connects with TLS (DICOM TLS, PS3.15 Annex B), often on port 2762.
   The certificate of the peer must hold the name of `--dimse-host` and come from a system root or from `--ca-file`.
   For a peer that asks for a client certificate, give `--client-cert` and `--client-key`.
 
 ```sh
 target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 2762 --called-ae PACS \
-    --dimse-tls --ca-file ~/pacs-ca.pem
+    --dimse-tls --ca-file ~/pacs-ca.pem --username alice --password-file ~/.pacs-password
 ```
 
 ## Layout
@@ -288,8 +297,8 @@ It is off by default.
 | Flag | Default | Meaning |
 | -- | -- | -- |
 | `--dicomweb-url URL` | none | Root of the DICOMweb service |
-| `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token (mode 0600) |
-| `--username USER` | none | User name for HTTP Basic authentication; excludes `--token-file` |
+| `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token, for DIMSE a JSON Web Token (mode 0600) |
+| `--username USER` | none | User name for HTTP Basic authentication or the DIMSE user identity; excludes `--token-file` |
 | `--password-file FILE` | `DICOMFS_PASSWORD` | File that holds the password of `--username` (mode 0600) |
 | `--token-command "PROGRAM ARGS"` | none | Program that prints a bearer token; DICOMweb only |
 | `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots, for DICOMweb or `--dimse-tls`; only you or root may write to the file |
@@ -301,6 +310,7 @@ It is off by default.
 | `--dimse-host HOST` | none | Host of the DIMSE peer; needs `--called-ae` |
 | `--dimse-port PORT` | 104 | Port of the DIMSE peer |
 | `--dimse-tls` | off | TLS to the DIMSE peer, with a check of its certificate |
+| `--allow-insecure-dimse` | off | Allows a DIMSE password or token without `--dimse-tls` to hosts other than loopback |
 | `--called-ae TITLE` | none | AE title of the DIMSE peer |
 | `--calling-ae TITLE` | DICOMFS | AE title of dicomfs |
 | `--listing-limit N` | 5000 | Most records one listing shows |

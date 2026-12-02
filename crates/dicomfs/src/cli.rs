@@ -14,6 +14,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use dicomfs::{DiskOptions, Policy, Uploading};
 use dicomfs_core::{ClientCert, Upload};
 use dicomfs_dicomweb::{Auth, Config};
+use dicomfs_dimse::Identity;
 use dicomfs_vfs::yaml::{Bulk, Yaml};
 use jiff::{Span, SpanRelativeTo, tz::TimeZone};
 use reqwest::Url;
@@ -282,9 +283,9 @@ pub(crate) struct ServerArgs {
     /// AE title of dicomfs, which the DIMSE peer must know.
     #[arg(long, default_value = "DICOMFS")]
     calling_ae: String,
-    /// File that holds the bearer token. Only its owner may read it (mode 0600 or stricter).
-    /// Without this flag, `--username` and `--token-command`, the token comes from the
-    /// environment variable `DICOMFS_TOKEN`.
+    /// File that holds the bearer token; DIMSE sends it as a JSON Web Token. Only its owner
+    /// may read it (mode 0600 or stricter). Without this flag, `--username` and
+    /// `--token-command`, the token comes from the environment variable `DICOMFS_TOKEN`.
     #[arg(long)]
     token_file: Option<PathBuf>,
     /// Program that prints a bearer token, and its arguments, separated by whitespace; no
@@ -297,8 +298,9 @@ pub(crate) struct ServerArgs {
         conflicts_with_all = ["token_file", "username", "password_file"]
     )]
     token_command: Option<String>,
-    /// User name for HTTP Basic authentication. The password comes from `--password-file`,
-    /// else from the environment variable `DICOMFS_PASSWORD`.
+    /// User name for HTTP Basic authentication or the DIMSE user identity. The password
+    /// comes from `--password-file`, else from the environment variable `DICOMFS_PASSWORD`;
+    /// without either, DIMSE sends the user name alone.
     #[arg(long, conflicts_with = "token_file")]
     username: Option<String>,
     /// File that holds the password of `--username`, without other text; one line end at
@@ -330,6 +332,10 @@ pub(crate) struct ServerArgs {
     /// cross the network unencrypted.
     #[arg(long)]
     allow_insecure_http: bool,
+    /// Allows a DIMSE password or token without `--dimse-tls` to hosts other than loopback.
+    /// They then cross the network unencrypted.
+    #[arg(long, requires = "dimse_host")]
+    allow_insecure_dimse: bool,
 }
 
 impl ServerArgs {
@@ -392,8 +398,35 @@ impl ServerArgs {
             .map_err(|e| e.to_string())
     }
 
+    /// The DIMSE user identity of the flags, else of the environment.
+    fn identity(&self, env: &Env) -> Result<Option<Identity>, String> {
+        if let Some(user) = &self.username {
+            let password = match &self.password_file {
+                Some(p) => Some(private_file(p, "password file")?),
+                None => env.password.clone(),
+            };
+            return Ok(Some(match password {
+                Some(p) => Identity::Password {
+                    user: user.clone(),
+                    password: line(&p).to_owned(),
+                },
+                None => Identity::User(user.clone()),
+            }));
+        }
+        if let Some(p) = &self.token_file {
+            let token = private_file(p, "token file")?;
+            return Ok(Some(Identity::Jwt(token.trim().to_owned())));
+        }
+        Ok(env
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| Identity::Jwt(t.to_owned())))
+    }
+
     /// The DIMSE settings, or `None` without a host.
-    pub(crate) fn dimse(&self) -> Result<Option<dicomfs_dimse::Config>, String> {
+    pub(crate) fn dimse(&self, env: &Env) -> Result<Option<dicomfs_dimse::Config>, String> {
         let Some(host) = self.dimse_host.clone() else {
             return Ok(None);
         };
@@ -414,6 +447,8 @@ impl ServerArgs {
             max_listing_bytes: self.max_listing_bytes,
             keep: dicomfs_dimse::KEEP,
             tls,
+            identity: self.identity(env)?,
+            allow_insecure: self.allow_insecure_dimse,
         }))
     }
 }
@@ -948,7 +983,10 @@ mod tests {
     #[test]
     fn dimse_tls_reads_the_certificate_files() {
         let peer = ["--dimse-host=pacs.test", "--called-ae=PACS"];
-        let c = server(&peer).dimse().expect("valid").expect("configured");
+        let c = server(&peer)
+            .dimse(&Env::default())
+            .expect("valid")
+            .expect("configured");
         assert_eq!(c.tls, None);
 
         let ca = secret(0o644);
@@ -965,7 +1003,7 @@ mod tests {
             &cert_flag,
             &key_flag,
         ])
-        .dimse()
+        .dimse(&Env::default())
         .expect("valid")
         .expect("configured")
         .tls;
@@ -975,7 +1013,7 @@ mod tests {
         };
         assert_eq!(tls, Some(want));
         let tls = server(&[peer[0], peer[1], "--dimse-tls"])
-            .dimse()
+            .dimse(&Env::default())
             .expect("valid")
             .expect("configured")
             .tls;
@@ -984,9 +1022,65 @@ mod tests {
         let shared = secret(0o640);
         let flag = format!("--client-key={}", shared.path().display());
         let e = server(&[peer[0], peer[1], "--dimse-tls", &cert_flag, &flag])
-            .dimse()
+            .dimse(&Env::default())
             .expect_err("readable key");
         assert!(e.contains("client key") && e.contains("chmod 600"), "{e}");
+    }
+
+    fn identity(args: &[&str], env: &Env) -> Result<Option<Identity>, String> {
+        let mut all = vec!["--dimse-host=pacs.test", "--called-ae=PACS"];
+        all.extend_from_slice(args);
+        Ok(server(&all).dimse(env)?.expect("configured").identity)
+    }
+
+    #[test]
+    fn the_dimse_identity_comes_from_the_same_flags_and_environment() {
+        let password = |u: &str, p: &str| {
+            Some(Identity::Password {
+                user: u.into(),
+                password: p.into(),
+            })
+        };
+        let jwt = |t: &str| Some(Identity::Jwt(t.into()));
+        let both = env(Some(" x\n"), Some("y\n"));
+        assert_eq!(identity(&[], &Env::default()), Ok(None));
+        assert_eq!(identity(&[], &env(Some(" "), Some("y"))), Ok(None));
+        assert_eq!(identity(&[], &both), Ok(jwt("x")));
+        assert_eq!(
+            identity(&["--username=ana"], &both),
+            Ok(password("ana", "y"))
+        );
+        assert_eq!(
+            identity(&["--username=ana"], &env(Some("x"), None)),
+            Ok(Some(Identity::User("ana".into())))
+        );
+
+        let private = secret(0o600);
+        let flag = format!("--password-file={}", private.path().display());
+        assert_eq!(
+            identity(&["--username=ana", &flag], &both),
+            Ok(password("ana", "s3cret"))
+        );
+        let flag = format!("--token-file={}", private.path().display());
+        assert_eq!(identity(&[&flag], &both), Ok(jwt("s3cret")));
+
+        let shared = secret(0o640);
+        let flag = format!("--token-file={}", shared.path().display());
+        let e = identity(&[&flag], &both).expect_err("readable");
+        assert!(e.contains("token file") && e.contains("chmod 600"), "{e}");
+    }
+
+    #[test]
+    fn insecure_dimse_is_allowed_only_on_request() {
+        let peer = ["--dimse-host=pacs.test", "--called-ae=PACS"];
+        let c = server(&peer).dimse(&Env::default()).expect("valid");
+        assert!(!c.expect("configured").allow_insecure);
+        let c = server(&[peer[0], peer[1], "--allow-insecure-dimse"])
+            .dimse(&Env::default())
+            .expect("valid");
+        assert!(c.expect("configured").allow_insecure);
+        let lone = ["dicomfs", "mount", "/m", "--allow-insecure-dimse"];
+        assert!(Cli::try_parse_from(lone).is_err());
     }
 
     #[test]
@@ -1008,9 +1102,12 @@ mod tests {
 
     #[test]
     fn dimse_flags_set_the_peer() {
-        assert_eq!(server(&[]).dimse().map(|c| c.is_none()), Ok(true));
+        assert_eq!(
+            server(&[]).dimse(&Env::default()).map(|c| c.is_none()),
+            Ok(true)
+        );
         let c = server(&["--dimse-host=pacs.test", "--called-ae=PACS"])
-            .dimse()
+            .dimse(&Env::default())
             .expect("valid")
             .expect("configured");
         assert_eq!(
@@ -1030,7 +1127,7 @@ mod tests {
             "--request-timeout=5s",
             "--max-listing-bytes=1MiB",
         ])
-        .dimse()
+        .dimse(&Env::default())
         .expect("valid")
         .expect("configured");
         assert_eq!((c.port, c.calling.as_str()), (11112, "ME"));

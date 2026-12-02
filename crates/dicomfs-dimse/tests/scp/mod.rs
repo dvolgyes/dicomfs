@@ -13,8 +13,11 @@ use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries;
 use dicom_ul::{
     ServerAssociationOptions,
-    association::AsyncServerAssociation,
-    pdu::{AbortRQSource, PDataValue, PDataValueType, Pdu, PresentationContextResultReason},
+    association::{AsyncServerAssociation, server::AccessControl},
+    pdu::{
+        AbortRQSource, AssociationRJServiceUserReason, PDataValue, PDataValueType, Pdu,
+        PresentationContextResultReason, UserIdentity,
+    },
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -84,7 +87,13 @@ pub(crate) struct Plan {
     pub(crate) then: Then,
     /// Serves TLS with these settings.
     pub(crate) tls: Option<Arc<rustls::ServerConfig>>,
+    /// Accepts only associations with this identity: its type (PS3.7 D.3.3.7), primary and
+    /// secondary field.
+    pub(crate) identity: Option<Claim>,
 }
+
+/// A user identity as the server receives it: type, primary and secondary field.
+pub(crate) type Claim = (u8, Vec<u8>, Vec<u8>);
 
 /// A connection the server can run an association on.
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -106,6 +115,7 @@ impl Default for Plan {
             silent: false,
             then: Then::Serve,
             tls: None,
+            identity: None,
         }
     }
 }
@@ -128,6 +138,8 @@ struct Log {
     associations: usize,
     /// Release requests of the client.
     releases: usize,
+    /// Identity of each association request.
+    claims: Vec<Option<Claim>>,
 }
 
 #[derive(Debug)]
@@ -172,11 +184,55 @@ impl Scp {
         let log = self.log.lock().expect("lock");
         (log.associations, log.releases)
     }
+
+    /// Identity of each association request, accepted or not.
+    #[allow(dead_code, reason = "only the identity tests read the claims")]
+    pub(crate) fn claims(&self) -> Vec<Option<Claim>> {
+        self.log.lock().expect("lock").claims.clone()
+    }
+}
+
+/// Accepts the called AE title of the server, and the identity of the plan; logs each claim.
+struct Gate<'a> {
+    want: Option<&'a Claim>,
+    log: &'a Mutex<Log>,
+}
+
+impl AccessControl for Gate<'_> {
+    fn check_access(
+        &self,
+        this_ae_title: &str,
+        _calling_ae_title: &str,
+        called_ae_title: &str,
+        user_identity: Option<&UserIdentity>,
+    ) -> Result<(), AssociationRJServiceUserReason> {
+        let claim = user_identity.map(|u| {
+            let kind = match u.identity_type() {
+                dicom_ul::pdu::UserIdentityType::Username => 1,
+                dicom_ul::pdu::UserIdentityType::UsernamePassword => 2,
+                dicom_ul::pdu::UserIdentityType::Jwt => 5,
+                _ => 0,
+            };
+            (kind, u.primary_field(), u.secondary_field())
+        });
+        let ok = self.want.is_none_or(|w| claim.as_ref() == Some(w));
+        self.log.lock().expect("lock").claims.push(claim);
+        if this_ae_title != called_ae_title {
+            return Err(AssociationRJServiceUserReason::CalledAETitleNotRecognized);
+        }
+        if !ok {
+            return Err(AssociationRJServiceUserReason::NoReasonGiven);
+        }
+        Ok(())
+    }
 }
 
 async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
     let options = ServerAssociationOptions::new()
-        .accept_called_ae_title()
+        .ae_access_control(Gate {
+            want: plan.identity.as_ref(),
+            log,
+        })
         .ae_title(AE_TITLE)
         .promiscuous(true)
         .with_transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)

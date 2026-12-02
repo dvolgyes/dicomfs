@@ -58,6 +58,8 @@ pub(crate) fn dimse(server: &Orthanc) -> Arc<Dimse> {
         max_listing_bytes: 64 << 20,
         keep: dicomfs_dimse::KEEP,
         tls: None,
+        identity: None,
+        allow_insecure: false,
     })
     .expect("valid configuration");
     Arc::new(backend)

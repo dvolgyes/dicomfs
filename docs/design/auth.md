@@ -53,6 +53,7 @@ The user chose all four additions on 2026-12-02.
 - DICOMweb keeps its rules: https, or http to loopback only unless `--allow-insecure-http`; no redirects; credentials go only to the configured origin.
 - DIMSE refuses a passcode or token without `--dimse-tls` to a host other than loopback, unless `--allow-insecure-dimse`.
   A user name alone is not a secret and needs no TLS.
+  `DICOMFS_TOKEN` and `DICOMFS_PASSWORD` count as given: a DIMSE mount to a remote host without TLS fails when one of them applies.
 - TLS uses rustls with the aws-lc-rs provider and its safe default versions (TLS 1.2 and 1.3).
   The server certificate is checked against the system roots and the `--ca-file` roots, for the name of `--dimse-host` or the host of the URL.
   dicomfs makes no own choice of cipher suite, version, or key type, and generates no key.
@@ -93,6 +94,9 @@ Residual risks, owner: the user.
   When it is too slow, dicomfs kills the program, but not the processes that the program started.
   A separate process group would allow that, but would also stop a program that asks for input on the terminal.
 - A DIMSE peer that ignores User Identity Negotiation accepts any identity; dicomfs cannot tell.
+  dicomfs does not ask the peer for a positive response, because dicom-ul 0.10 always sends the request without it.
+- A DIMSE peer can refuse an association request larger than its largest PDU, often 16 KiB; a long JSON Web Token then fails.
+  dicomfs refuses identities of more than 65 000 bytes, the limit of the request format.
 - With `--allow-insecure-dimse` or `--allow-insecure-http`, credentials cross the network in clear.
 - A rejected association does not say why; a wrong passcode shows as "the server rejected the association".
 

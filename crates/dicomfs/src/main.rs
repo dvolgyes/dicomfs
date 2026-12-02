@@ -8,7 +8,7 @@ use clap::Parser;
 use dicomfs::Settings;
 use dicomfs_core::{Backend, SystemClock, Upload};
 use dicomfs_dicomweb::DicomWeb;
-use dicomfs_dimse::Dimse;
+use dicomfs_dimse::{ConfigError, Dimse};
 use dicomfs_vfs::Options;
 use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::{
@@ -106,7 +106,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 type Server = (Arc<dyn Backend>, Arc<dyn Upload>);
 
 fn backend(args: &MountArgs, rt: &Runtime) -> Result<Server, Box<dyn Error>> {
-    if let Some(config) = args.server.dicomweb(&Env::read())? {
+    let env = Env::read();
+    if let Some(config) = args.server.dicomweb(&env)? {
         let b = Arc::new(DicomWeb::new(config)?);
         rt.block_on(b.prepare())?;
         if args.server.dimse_host.is_some() {
@@ -115,8 +116,15 @@ fn backend(args: &MountArgs, rt: &Runtime) -> Result<Server, Box<dyn Error>> {
         tracing::info!(backend = %b.id(), "using DICOMweb");
         return Ok((b.clone(), b));
     }
-    if let Some(config) = args.server.dimse()? {
-        let b = Arc::new(Dimse::new(config)?);
+    if let Some(config) = args.server.dimse(&env)? {
+        let b = Arc::new(Dimse::new(config).map_err(|e| match e {
+            ConfigError::Insecure => format!(
+                "{e}. The password comes from --password-file or DICOMFS_PASSWORD, the \
+                 token from --token-file or DICOMFS_TOKEN; give --dimse-tls, or \
+                 --allow-insecure-dimse to accept the risk"
+            ),
+            e => e.to_string(),
+        })?);
         tracing::info!(backend = %b.id(), "using DIMSE");
         return Ok((b.clone(), b));
     }

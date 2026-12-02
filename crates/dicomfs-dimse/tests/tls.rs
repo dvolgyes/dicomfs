@@ -109,6 +109,8 @@ fn config(scp: &Scp, host: &str, tls: Tls) -> Config {
         max_listing_bytes: 1 << 20,
         keep: Duration::from_secs(5),
         tls: Some(tls),
+        identity: None,
+        allow_insecure: false,
     }
 }
 
