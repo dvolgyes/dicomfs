@@ -1,0 +1,13 @@
+---
+ci:
+  skip: [cargo-deny]
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-deny
+        name: cargo deny (advisories, bans, licenses, sources)
+        entry: cargo deny --locked check
+        language: system
+        files: (^|/)(Cargo\.(toml|lock)|deny\.toml)$
+        pass_filenames: false

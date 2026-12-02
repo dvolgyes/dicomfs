@@ -1,0 +1,9 @@
+---
+repos:
+  - repo: local
+    hooks:
+      - id: no-spaces-in-filenames
+        name: Check for spaces in filenames
+        entry: Filenames must not contain spaces
+        language: fail
+        files: '\s'

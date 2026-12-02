@@ -1,0 +1,13 @@
+---
+ci:
+  skip: [cargo-shear]
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-shear
+        name: cargo shear (unused and misplaced dependencies)
+        entry: cargo shear --deny-warnings
+        language: system
+        files: (^|/)(Cargo\.(toml|lock)|.*\.rs)$
+        pass_filenames: false

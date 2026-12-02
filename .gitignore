@@ -2,3 +2,4 @@
 *.profraw
 /fuzz/artifacts
 /fuzz/corpus
+.pre-commit-local-config.d/

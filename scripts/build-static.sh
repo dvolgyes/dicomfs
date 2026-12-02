@@ -9,22 +9,22 @@ channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$root/rust-toolchain.toml")
 tag=${image#rust:}
 tag=${tag%%-alpine@*}
 if [ "$channel" != "$tag" ]; then
-  echo "build-static.sh: the image has Rust $tag, but rust-toolchain.toml asks for $channel" >&2
-  exit 1
+	echo "build-static.sh: the image has Rust $tag, but rust-toolchain.toml asks for $channel" >&2
+	exit 1
 fi
 target=$(uname -m)-unknown-linux-musl
 out=$root/target/static
 registry=${CARGO_HOME:-$HOME/.cargo}/registry
 mkdir -p "$out" "$registry"
 docker run --rm -u "$(id -u):$(id -g)" \
-  -e CARGO_HOME=/cargo -e RUSTUP_TOOLCHAIN="$channel" -e CARGO_TARGET_DIR=/target \
-  -e CARGO_PROFILE_RELEASE_STRIP=symbols -e CARGO_TERM_COLOR \
-  -v "$registry:/cargo/registry" -v "$root:/src:ro" -v "$out:/target" -w /src \
-  "$image" cargo build --release --locked -p dicomfs --target "$target" "$@" >&2
+	-e CARGO_HOME=/cargo -e RUSTUP_TOOLCHAIN="$channel" -e CARGO_TARGET_DIR=/target \
+	-e CARGO_PROFILE_RELEASE_STRIP=symbols -e CARGO_TERM_COLOR \
+	-v "$registry:/cargo/registry" -v "$root:/src:ro" -v "$out:/target" -w /src \
+	"$image" cargo build --release --locked -p dicomfs --target "$target" "$@" >&2
 bin=$out/$target/release/dicomfs
 if readelf -d "$bin" | grep -q NEEDED || readelf -l "$bin" | grep -q INTERP; then
-  echo "build-static.sh: $bin links shared libraries" >&2
-  exit 1
+	echo "build-static.sh: $bin links shared libraries" >&2
+	exit 1
 fi
 "$bin" --version >&2
 echo "$bin"

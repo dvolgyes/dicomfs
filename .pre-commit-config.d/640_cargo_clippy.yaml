@@ -1,0 +1,19 @@
+---
+ci:
+  skip: [cargo-clippy, cargo-clippy-default-features]
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-clippy
+        name: cargo clippy (all features)
+        entry: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        language: system
+        files: (^|/)(Cargo\.(toml|lock)|clippy\.toml|.*\.rs)$
+        pass_filenames: false
+      - id: cargo-clippy-default-features
+        name: cargo clippy (default features)
+        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
+        language: system
+        files: (^|/)(Cargo\.(toml|lock)|clippy\.toml|.*\.rs)$
+        pass_filenames: false

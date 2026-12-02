@@ -1,9 +1,9 @@
 [package]
 name = "dicomfs-dimse"
-description = "DIMSE (C-FIND, C-GET, C-STORE) backend for dicomfs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "DIMSE (C-FIND, C-GET, C-STORE) backend for dicomfs."
 license.workspace = true
 publish.workspace = true
 

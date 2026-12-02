@@ -316,6 +316,23 @@ cargo nextest run --workspace --all-features
 - The mount tests need `/dev/fuse`.
 - CI (`.github/workflows/ci.yml`) runs the pre-commit hooks, clippy and the tests with all features, the profile `it`, and the static build for x86_64 and aarch64.
 
+### Pre-commit hooks
+
+`pcm` (Pre-Commit Manager) generates `.pre-commit-config.yaml` from the numbered files in `.pre-commit-config.d/`.
+Do not edit `.pre-commit-config.yaml`; change a file in `.pre-commit-config.d/` and run `pcm render --root . --all`.
+Hooks for one machine only go in `.pre-commit-local-config.d/`, which git ignores.
+
+```sh
+cargo install --locked cargo-nextest cargo-deny cargo-shear
+uvx pre-commit install
+uvx pre-commit run --all-files
+```
+
+- All files: file size (500 KB), UTF-8 encoding, byte order marks, invisible and bidirectional Unicode characters, line endings, trailing whitespace, merge markers, private keys and other secrets (gitleaks), spelling (typos).
+- Rust: `cargo fmt`, clippy with all features and with the default features (`-D warnings`), `cargo doc` with `-D warnings`, cargo-deny, cargo-shear (unused dependencies) and the tests with all features.
+- TOML, YAML, Markdown and shell: tombi, yamlfmt and yamllint, mdformat, shfmt and shellcheck.
+- GitHub workflows: schema check, actionlint and zizmor.
+
 ## License
 
 BSD 3-Clause; see [LICENSE](LICENSE).

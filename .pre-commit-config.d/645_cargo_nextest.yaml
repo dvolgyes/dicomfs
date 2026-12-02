@@ -1,0 +1,13 @@
+---
+ci:
+  skip: [cargo-nextest]
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-nextest
+        name: cargo nextest (all features)
+        entry: cargo nextest run --workspace --all-features --locked --no-tests=pass
+        language: system
+        files: (^|/)(Cargo\.(toml|lock)|.*\.rs|nextest\.toml)$|/proptest-regressions/
+        pass_filenames: false

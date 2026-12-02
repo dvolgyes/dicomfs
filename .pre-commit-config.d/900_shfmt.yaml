@@ -1,0 +1,5 @@
+---
+- repo: https://github.com/maxwinterstein/shfmt-py
+  rev: v4.2.0
+  hooks:
+    - id: shfmt

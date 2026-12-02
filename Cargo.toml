@@ -10,12 +10,6 @@ license = "BSD-3-Clause"
 publish = false
 
 [workspace.dependencies]
-dicomfs-cache = { path = "crates/dicomfs-cache" }
-dicomfs-core = { path = "crates/dicomfs-core" }
-dicomfs-dicomweb = { path = "crates/dicomfs-dicomweb" }
-dicomfs-dimse = { path = "crates/dicomfs-dimse" }
-dicomfs-testkit = { path = "crates/dicomfs-testkit" }
-dicomfs-vfs = { path = "crates/dicomfs-vfs" }
 async-trait = "0.1.92"
 base64 = "0.23.1"
 clap = "4.6.10"
@@ -26,6 +20,12 @@ dicom-object = "0.10.1"
 dicom-parser = "0.10.1"
 dicom-transfer-syntax-registry = { version = "0.10.1", default-features = false }
 dicom-ul = { version = "0.10.1", features = ["async"] }
+dicomfs-cache = { path = "crates/dicomfs-cache" }
+dicomfs-core = { path = "crates/dicomfs-core" }
+dicomfs-dicomweb = { path = "crates/dicomfs-dicomweb" }
+dicomfs-dimse = { path = "crates/dicomfs-dimse" }
+dicomfs-testkit = { path = "crates/dicomfs-testkit" }
+dicomfs-vfs = { path = "crates/dicomfs-vfs" }
 fuser = "0.19.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 jiff = "1.1.0"
@@ -33,10 +33,10 @@ memchr = "2.8.3"
 nix = "0.31.2"
 proptest = "1.12.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "stream"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_norway = "0.9.42"
-serde = { version = "1.0.229", features = ["derive"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
 sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -46,18 +46,18 @@ tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 wiremock = "0.6.5"
 
-[workspace.lints.rust]
-unsafe_code = "deny"
-missing_debug_implementations = "warn"
-unreachable_pub = "warn"
-
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-missing_errors_doc = "allow"
-must_use_candidate = "allow"
 dbg_macro = "warn"
-print_stdout = "warn"
+missing_errors_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+pedantic = { level = "warn", priority = -1 }
 print_stderr = "warn"
+print_stdout = "warn"
 unwrap_used = "warn"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unsafe_code = "deny"

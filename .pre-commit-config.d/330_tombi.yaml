@@ -1,0 +1,20 @@
+---
+ci:
+  skip: [tombi-formatter, tombi-linter]
+
+repos:
+  - repo: local
+    hooks:
+      - id: tombi-formatter
+        name: Tombi TOML formatter
+        entry: uvx tombi@1.11.3 format
+        language: system
+        types: [toml]
+        exclude: (^|/)Cargo\.lock$
+
+      - id: tombi-linter
+        name: Tombi TOML linter
+        entry: uvx tombi@1.11.3 lint --error-on-warnings
+        language: system
+        types: [toml]
+        exclude: (^|/)Cargo\.lock$

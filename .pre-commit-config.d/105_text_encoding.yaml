@@ -1,0 +1,14 @@
+---
+repos:
+  - repo: local
+    hooks:
+      - id: check-utf8
+        name: Check that text files are UTF-8
+        entry: scripts/check-utf8.sh
+        language: script
+        types: [text]
+      - id: forbid-invisible-unicode
+        name: Forbid invisible and bidirectional Unicode characters
+        entry: '\xc2\xa0|\xe2\x80[\x8b-\x8f\xaa-\xae\xaf]|\xe2\x81[\xa0\xa6-\xa9]|\xef\xbb\xbf'
+        language: pygrep
+        types: [text]

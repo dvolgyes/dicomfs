@@ -1,0 +1,13 @@
+---
+ci:
+  skip: [cargo-doc]
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-doc
+        name: cargo doc (broken links and doc warnings)
+        entry: env RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --all-features --no-deps --locked
+        language: system
+        files: (^|/)(Cargo\.(toml|lock)|.*\.rs)$
+        pass_filenames: false
