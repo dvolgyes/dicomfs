@@ -102,7 +102,22 @@ scripts/build-static.sh
   This allocator gives large buffers back to the kernel at once, so the static binary is slower than a glibc build: uploads by about 25 % to 35 %, downloads by up to about 15 %.
 - The binary runs on Linux of the same architecture, without Rust or other libraries.
   It still needs the program `fusermount3` (package `fuse3` on most distributions), because a user without root privileges mounts a FUSE filesystem through it.
-- A tag `v<version>` makes the release workflow build the x86_64 and aarch64 binaries and put them, with their SHA-256 sums, in a draft GitHub release.
+
+### Releases
+
+A tag `v<version>` starts the release workflow (`.github/workflows/release.yml`).
+The tag must be the version in `Cargo.toml`, else the workflow stops.
+The workflow publishes a GitHub release with these files, each with a SHA-256 sum:
+
+- `dicomfs-v<version>-x86_64-linux-musl.tar.gz` and `dicomfs-v<version>-aarch64-linux-musl.tar.gz`: the static binary, `README.md` and the license files.
+- `dicomfs-v<version>-src.tar.gz`: the files of the tagged commit.
+- `dicomfs-v<version>-vendored-src.tar.gz`: the same, with the source of all crates of `Cargo.lock` in `vendor/` and a `.cargo/config.toml` that uses them.
+  `cargo build --offline --locked` then needs no network.
+  The workflow builds the static binary from this archive without network before it publishes the release.
+
+A tag with a hyphen, such as `v0.2.0-rc.1`, makes a pre-release.
+`scripts/source-release.sh VERSION OUTDIR` makes the two source archives locally, from the commit `HEAD`.
+The same commit and the same versions of git, cargo, tar and gzip give the same bytes.
 
 ### DIMSE
 

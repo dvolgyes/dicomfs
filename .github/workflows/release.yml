@@ -12,8 +12,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tag:
+    name: Check that the tag is the package version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v$version of Cargo.toml"
+            exit 1
+          fi
+
   build:
     name: Static binary (${{ matrix.arch }})
+    needs: tag
     strategy:
       matrix:
         include:
@@ -26,13 +41,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Check that the tag is the package version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::the tag $GITHUB_REF_NAME is not v$version of Cargo.toml"
-            exit 1
-          fi
       - run: rustup toolchain install
       - name: Build and package
         env:
@@ -51,9 +59,31 @@ jobs:
           path: dist/*.tar.gz*
           if-no-files-found: error
 
+  source:
+    name: Source archives
+    needs: tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Make the plain and the vendored source archive
+        run: scripts/source-release.sh "$GITHUB_REF_NAME" dist
+      - name: Build the static binary from the vendored archive without network
+        run: |
+          check=$(mktemp -d)
+          tar -xzf "dist/dicomfs-$GITHUB_REF_NAME-vendored-src.tar.gz" -C "$check"
+          CARGO_HOME="$check/cargo" "$check/dicomfs-$GITHUB_REF_NAME/scripts/build-static.sh" --offline
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dicomfs-source
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
   release:
-    name: Draft release
-    needs: build
+    name: Publish release
+    needs: [build, source]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -62,7 +92,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Create a draft release
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes dist/*
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" dist/*
