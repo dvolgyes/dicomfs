@@ -2,10 +2,10 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
 use dicomfs_core::{
-    Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
-    Series, Sink, Study, StudyQuery, Uid,
+    Backend, BackendError, BackendId, Instance, InstanceKey, Item, Listing, Patient, PatientQuery,
+    Receipt, Series, Sink, Source, Study, StudyQuery, Uid, Upload, UploadError,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::Archive;
 
@@ -17,6 +17,7 @@ pub enum Op {
     Series,
     Instances,
     Fetch,
+    Store,
 }
 
 /// In-memory backend over an [`Archive`], with call counters and injected latency and failures.
@@ -32,6 +33,7 @@ struct State {
     calls: HashMap<Op, usize>,
     latency: HashMap<Op, Duration>,
     failures: HashMap<Op, fn() -> BackendError>,
+    refusal: Option<fn() -> UploadError>,
 }
 
 impl FakeBackend {
@@ -65,6 +67,12 @@ impl FakeBackend {
         };
     }
 
+    /// Makes every later store fail, after its latency, with the error `e` makes, and store
+    /// nothing. `None` ends the failures.
+    pub fn set_refusal(&self, e: Option<fn() -> UploadError>) {
+        self.lock().refusal = e;
+    }
+
     /// Changes the server content, as an upload or deletion would.
     pub fn update(&self, f: impl FnOnce(&mut Archive)) {
         f(&mut self.lock().archive);
@@ -74,7 +82,7 @@ impl FakeBackend {
         self.state.lock().expect("fake backend lock")
     }
 
-    async fn enter(&self, op: Op) -> Result<Archive, BackendError> {
+    async fn count(&self, op: Op) {
         let delay = {
             let mut s = self.lock();
             *s.calls.entry(op).or_default() += 1;
@@ -83,6 +91,10 @@ impl FakeBackend {
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
         }
+    }
+
+    async fn enter(&self, op: Op) -> Result<Archive, BackendError> {
+        self.count(op).await;
         let s = self.lock();
         match s.failures.get(&op) {
             Some(e) => Err(e()),
@@ -134,5 +146,20 @@ impl Backend for FakeBackend {
         sink.write_all(&content).await?;
         sink.flush().await?;
         Ok(content.len() as u64)
+    }
+}
+
+#[async_trait]
+impl Upload for FakeBackend {
+    async fn store(&self, file: &mut Source<'_>, _item: &Item) -> Result<Receipt, UploadError> {
+        self.count(Op::Store).await;
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).await?;
+        let mut s = self.lock();
+        if let Some(e) = s.refusal {
+            return Err(e());
+        }
+        s.archive.insert(content).map_err(UploadError::Refused)?;
+        Ok(Receipt::default())
     }
 }

@@ -115,7 +115,7 @@ pub fn instance(o: &InMemDicomObject) -> Result<Instance, RecordError> {
     })
 }
 
-fn uid(o: &InMemDicomObject, tag: Tag) -> Result<Uid, RecordError> {
+pub(crate) fn uid(o: &InMemDicomObject, tag: Tag) -> Result<Uid, RecordError> {
     Uid::parse(&text(o, tag).unwrap_or_default()).map_err(|error| RecordError { tag, error })
 }
 

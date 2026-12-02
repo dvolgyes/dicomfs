@@ -23,6 +23,7 @@ dicom-core = "0.10.1"
 dicom-dictionary-std = "0.10.1"
 dicom-json = "0.10.1"
 dicom-object = "0.10.1"
+dicom-parser = "0.10.1"
 dicom-transfer-syntax-registry = { version = "0.10.1", default-features = false }
 dicom-ul = { version = "0.10.1", features = ["async"] }
 fuser = "0.19.0"

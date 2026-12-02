@@ -12,12 +12,15 @@ async-trait.workspace = true
 dicom-core.workspace = true
 dicom-dictionary-std.workspace = true
 dicom-object.workspace = true
+dicom-parser.workspace = true
+dicom-transfer-syntax-registry.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+dicomfs-testkit.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 
