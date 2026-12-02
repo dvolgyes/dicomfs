@@ -13,6 +13,9 @@
 //! counts that a parent listing reports for it. A change also counts for the enclosing study
 //! and patient, and makes their stored listings stale at once.
 //!
+//! A store through dicomfs is reported with [`CachedBackend::stored`]: it makes every listing
+//! that can hold the instance stale, global listings included, and drops its content.
+//!
 //! Every validity runs from the completion of the backend answer, by the injected clock.
 //! Concurrent requests for the same answer share one backend call. Errors are not kept.
 //!

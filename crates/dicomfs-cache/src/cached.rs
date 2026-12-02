@@ -10,8 +10,8 @@ use std::{
 
 use async_trait::async_trait;
 use dicomfs_core::{
-    Backend, BackendError, BackendId, Clock, Instance, InstanceKey, Listing, Patient, PatientQuery,
-    Series, Sink, Study, StudyQuery, Uid,
+    Backend, BackendError, BackendId, Clock, Instance, InstanceKey, Item, Listing, Patient,
+    PatientQuery, Series, Sink, Study, StudyQuery, Uid,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -80,6 +80,20 @@ impl CachedBackend {
         self
     }
 
+    /// Records that `item` was stored on the server.
+    ///
+    /// Every listing that can hold it is fetched again, its series, study and patient become
+    /// active, and its content is fetched again. A listing whose request was in flight is
+    /// returned but not kept.
+    pub async fn stored(&self, item: &Item) {
+        self.activity()
+            .stored(&item.key, &item.patient, self.clock.now());
+        let k = Key::Content(item.key.clone());
+        let _turn = self.store.turn(&k).await;
+        self.store.remove(&k);
+        self.discard(&k).await;
+    }
+
     /// Answers `key` from memory or disk while valid, otherwise from `load`, one request at
     /// a time.
     async fn load<T: Answer>(
@@ -98,10 +112,14 @@ impl CachedBackend {
         if let Some(a) = self.fresh(&key).and_then(T::unwrap) {
             return Ok((*a).clone());
         }
+        let epoch = self.activity().epoch();
         let a = Arc::new(load.await?);
         let value = T::wrap(Arc::clone(&a));
         let at = self.clock.now();
         let version = self.observe(&key, &value, at);
+        if self.activity().epoch() != epoch {
+            return Ok(Arc::unwrap_or_clone(a));
+        }
         self.store.put(
             key.clone(),
             Entry {
@@ -231,7 +249,7 @@ impl CachedBackend {
         let p = &self.policy;
         let valid = match key.class() {
             Class::Lasting => true,
-            Class::Global => age < p.global_ttl,
+            Class::Global => e.version == self.activity().epoch() && age < p.global_ttl,
             Class::Scoped(s) => {
                 let a = self.activity();
                 let ttl = if a.quiet(&s, p.quiet_window, now) {
@@ -272,7 +290,8 @@ impl CachedBackend {
         }
         match key.class() {
             Class::Scoped(s) => a.version(&s),
-            Class::Global | Class::Lasting => 0,
+            Class::Global => a.epoch(),
+            Class::Lasting => 0,
         }
     }
 
@@ -427,7 +446,7 @@ mod tests {
     use dicom_core::{DataElement, PrimitiveValue, VR};
     use dicom_dictionary_std::tags;
     use dicom_object::OpenFileOptions;
-    use dicomfs_core::PatientKey;
+    use dicomfs_core::{PatientKey, Upload, validate};
     use dicomfs_testkit::{Archive, FakeBackend, FakeClock, Op};
     use tokio::task::JoinSet;
 
@@ -879,6 +898,148 @@ mod tests {
         }
         r.remount(root.path());
         assert_eq!(r.fetch(&key).await, *a.content(&key).expect("content"));
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    /// A copy of the Part 10 file `file` as instance `instance` of series `series` of study
+    /// `study`.
+    fn moved(file: &[u8], study: &str, series: &str, instance: &str) -> Vec<u8> {
+        let mut o = OpenFileOptions::new()
+            .from_reader(&file[128..])
+            .expect("fixture parses");
+        for (tag, v) in [
+            (tags::STUDY_INSTANCE_UID, study),
+            (tags::SERIES_INSTANCE_UID, series),
+            (tags::SOP_INSTANCE_UID, instance),
+        ] {
+            o.put(DataElement::new(tag, VR::UI, PrimitiveValue::from(v)));
+        }
+        o.update_meta(|m| instance.clone_into(&mut m.media_storage_sop_instance_uid));
+        let mut out = Vec::new();
+        o.write_all(&mut out).expect("writing to memory succeeds");
+        out
+    }
+
+    impl Rig {
+        /// Stores `file` on the server and tells the cache.
+        async fn upload(&self, file: Vec<u8>) -> Item {
+            let item = validate(io::Cursor::new(&file), 1 << 30).expect("valid file");
+            self.fake
+                .store(&mut file.as_slice(), &item)
+                .await
+                .expect("stored");
+            self.cache.stored(&item).await;
+            item
+        }
+
+        /// A file of a new instance in the series of the rig.
+        async fn new_instance(&self) -> Vec<u8> {
+            let key = self.instances().await[0].key.clone();
+            let file = Archive::standard().content(&key).expect("content");
+            moved(
+                &file,
+                self.study.as_str(),
+                self.series.as_str(),
+                "1.2.826.0.1.3680043.99.1",
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_makes_every_listing_that_can_hold_it_stale() {
+        let r = rig(Policy::default());
+        let all = StudyQuery::all(100);
+        let one = StudyQuery {
+            uid: Some(r.study.clone()),
+            ..StudyQuery::all(100)
+        };
+        let patients = PatientQuery { limit: 100 };
+        let file = r.new_instance().await;
+        let before = r.instances().await.len();
+        r.series().await;
+        r.studies_of_patient().await;
+        r.cache.studies(&one).await.expect("studies");
+        r.cache.studies(&all).await.expect("studies");
+        r.cache.patients(&patients).await.expect("patients");
+
+        let item = r.upload(file).await;
+
+        let after = r.instances().await;
+        r.series().await;
+        r.studies_of_patient().await;
+        r.cache.studies(&one).await.expect("studies");
+        r.cache.studies(&all).await.expect("studies");
+        r.cache.patients(&patients).await.expect("patients");
+        assert_eq!(after.len(), before + 1);
+        assert!(after.iter().any(|i| i.key == item.key));
+        assert_eq!(r.fake.calls(Op::Instances), 2);
+        assert_eq!(r.fake.calls(Op::Series), 2);
+        assert_eq!(r.fake.calls(Op::Studies), 6);
+        assert_eq!(r.fake.calls(Op::Patients), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_study_makes_the_listing_of_its_patient_stale() {
+        let r = rig(Policy::default());
+        let file = r.new_instance().await;
+        r.studies_of_patient().await;
+
+        let study = "1.2.826.0.1.3680043.99.2";
+        r.upload(moved(&file, study, "1.2.826.0.1.3680043.99.2.1", study))
+            .await;
+
+        r.studies_of_patient().await;
+        assert_eq!(r.fake.calls(Op::Studies), 2);
+    }
+
+    #[tokio::test]
+    async fn a_store_makes_a_quiet_scope_active() {
+        let r = rig(Policy::default());
+        let file = r.new_instance().await;
+        r.series().await;
+        r.wait(HOUR);
+        r.series().await;
+
+        r.upload(file).await;
+
+        r.series().await;
+        r.wait(MINUTE);
+        r.series().await;
+        assert_eq!(r.fake.calls(Op::Series), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_in_flight_during_a_store_is_not_kept() {
+        let r = rig(Policy::default());
+        let file = r.new_instance().await;
+        r.fake.set_latency(Op::Studies, SECOND);
+        let cache = Arc::clone(&r.cache);
+        let pending = tokio::spawn(async move { cache.studies(&StudyQuery::all(100)).await });
+        while r.fake.calls(Op::Studies) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        r.upload(file).await;
+
+        pending.await.expect("joined").expect("studies");
+        r.cache
+            .studies(&StudyQuery::all(100))
+            .await
+            .expect("studies");
+        assert_eq!(r.fake.calls(Op::Studies), 2);
+    }
+
+    #[tokio::test]
+    async fn a_store_drops_kept_content_in_memory_and_on_disk() {
+        let (r, _root) = disk_rig();
+        let key = r.instances().await[0].key.clone();
+        let old = r.fetch(&key).await;
+        let new = renumbered(&old);
+
+        let item = r.upload(new.clone()).await;
+
+        assert_eq!(item.key, key);
+        assert_eq!(r.fetch(&key).await, new);
         assert_eq!(r.fake.calls(Op::Fetch), 2);
     }
 }

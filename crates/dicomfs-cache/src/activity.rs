@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use dicomfs_core::{PatientKey, Uid};
+use dicomfs_core::{InstanceKey, PatientKey, Uid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -88,6 +88,8 @@ pub(crate) struct Snapshot {
 pub(crate) struct Activity {
     scopes: HashMap<Scope, Record>,
     owners: HashMap<Uid, PatientKey>,
+    /// Number of stores through this cache; global listings are valid only within one.
+    epoch: u64,
 }
 
 /// A fingerprint of a record or listing. SHA-256 makes it stable across runs of one build, so
@@ -127,6 +129,18 @@ impl Activity {
 
     pub(crate) fn version(&self, scope: &Scope) -> u64 {
         self.scopes.get(scope).map_or(0, |r| r.version)
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Records a store of `key` for `patient`: its series, study and patient change, and the
+    /// epoch advances.
+    pub(crate) fn stored(&mut self, key: &InstanceKey, patient: &PatientKey, now: SystemTime) {
+        self.owner(&key.study, patient);
+        self.changed(Scope::Series(key.study.clone(), key.series.clone()), now);
+        self.epoch += 1;
     }
 
     /// Records that a study belongs to a patient, so its activity reaches the patient.
