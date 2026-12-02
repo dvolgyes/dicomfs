@@ -68,7 +68,7 @@ pub(crate) struct MountArgs {
     pub(crate) yaml: YamlArgs,
     /// Serves the built-in synthetic test archive.
     #[cfg(feature = "fake")]
-    #[arg(long, conflicts_with = "dicomweb_url")]
+    #[arg(long, conflicts_with_all = ["dicomweb_url", "dimse_host"])]
     pub(crate) fake: bool,
 }
 
@@ -167,13 +167,26 @@ impl YamlArgs {
     }
 }
 
-/// DICOMweb service.
+/// DICOMweb service or DIMSE peer. With both, dicomfs uses DICOMweb.
 #[derive(Debug, Args)]
 #[command(next_help_heading = "Server")]
 pub(crate) struct ServerArgs {
     /// Root of the DICOMweb service, such as `https://pacs.example/dicom-web`.
     #[arg(long)]
     pub(crate) dicomweb_url: Option<Url>,
+    /// Host of the DIMSE peer, which must offer Study Root C-FIND and C-GET. DIMSE traffic
+    /// is not encrypted: use it on trusted networks only.
+    #[arg(long, requires = "called_ae")]
+    pub(crate) dimse_host: Option<String>,
+    /// Port of the DIMSE peer.
+    #[arg(long, default_value_t = 104)]
+    dimse_port: u16,
+    /// AE title of the DIMSE peer.
+    #[arg(long)]
+    called_ae: Option<String>,
+    /// AE title of dicomfs, which the DIMSE peer must know.
+    #[arg(long, default_value = "DICOMFS")]
+    calling_ae: String,
     /// File that holds the bearer token. Only its owner may read it (mode 0600 or stricter).
     /// Without this flag, the token comes from the environment variable `DICOMFS_TOKEN`.
     #[arg(long)]
@@ -182,10 +195,11 @@ pub(crate) struct ServerArgs {
     /// you or root may write to it.
     #[arg(long)]
     ca_file: Option<PathBuf>,
-    /// Limit of one search request, and of each wait for data during a retrieve.
+    /// Limit of one search request (DIMSE: of association setup and of each wait for a
+    /// message), and of each wait for data during a retrieve.
     #[arg(long, default_value = "30s", value_parser = duration)]
     request_timeout: Duration,
-    /// Most bytes of one search response.
+    /// Most bytes of one search response (DIMSE: of all matches of one C-FIND).
     #[arg(long, default_value = "64MiB", value_parser = bytes)]
     max_listing_bytes: u64,
     /// Allows plain http to hosts other than loopback. Patient data and the token then
@@ -215,6 +229,18 @@ impl ServerArgs {
             allow_insecure_http: self.allow_insecure_http,
             ca: self.ca_file.as_deref().map(ca_file).transpose()?,
         }))
+    }
+
+    /// The DIMSE settings, or `None` without a host.
+    pub(crate) fn dimse(&self) -> Option<dicomfs_dimse::Config> {
+        Some(dicomfs_dimse::Config {
+            host: self.dimse_host.clone()?,
+            port: self.dimse_port,
+            called: self.called_ae.clone().unwrap_or_default(),
+            calling: self.calling_ae.clone(),
+            timeout: self.request_timeout,
+            max_listing_bytes: self.max_listing_bytes,
+        })
     }
 }
 
@@ -496,6 +522,54 @@ mod tests {
         assert_eq!(c.max_listing_bytes, 1 << 20);
         assert!(c.allow_insecure_http);
         assert!(c.token.is_none());
+    }
+
+    #[test]
+    fn dimse_flags_set_the_peer() {
+        assert!(server(&[]).dimse().is_none());
+        let c = server(&["--dimse-host=pacs.test", "--called-ae=PACS"])
+            .dimse()
+            .expect("configured");
+        assert_eq!(
+            (
+                c.host.as_str(),
+                c.port,
+                c.called.as_str(),
+                c.calling.as_str()
+            ),
+            ("pacs.test", 104, "PACS", "DICOMFS")
+        );
+        let c = server(&[
+            "--dimse-host=127.0.0.1",
+            "--dimse-port=11112",
+            "--called-ae=PACS",
+            "--calling-ae=ME",
+            "--request-timeout=5s",
+            "--max-listing-bytes=1MiB",
+        ])
+        .dimse()
+        .expect("configured");
+        assert_eq!((c.port, c.calling.as_str()), (11112, "ME"));
+        assert_eq!(
+            (c.timeout, c.max_listing_bytes),
+            (Duration::from_secs(5), 1 << 20)
+        );
+        assert!(
+            Cli::try_parse_from(["dicomfs", "mount", "/m", "--dimse-host=pacs.test"]).is_err(),
+            "the server's AE title is required"
+        );
+    }
+
+    #[cfg(feature = "fake")]
+    #[test]
+    fn the_fake_archive_excludes_servers() {
+        for server in [
+            "--dicomweb-url=http://localhost/web",
+            "--dimse-host=localhost",
+        ] {
+            let args = ["dicomfs", "mount", "/m", "--fake", "--called-ae=X", server];
+            assert!(Cli::try_parse_from(args).is_err(), "{server}");
+        }
     }
 
     #[test]

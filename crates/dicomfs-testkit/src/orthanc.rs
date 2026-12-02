@@ -1,7 +1,7 @@
 //! A disposable Orthanc server in Docker, for integration tests (`it_` tests).
 //!
-//! The container publishes its HTTP port on a free loopback port only, and is removed when
-//! the [`Orthanc`] value is dropped.
+//! The container publishes its HTTP and DIMSE ports on free loopback ports only, and is
+//! removed when the [`Orthanc`] value is dropped.
 
 use std::{process::Command, time::Duration};
 
@@ -9,10 +9,14 @@ use std::{process::Command, time::Duration};
 pub const IMAGE: &str =
     "orthancteam/orthanc@sha256:25738bcd515926ac8d33cacf09729a410a32c0a65d6cb8e61bd86fce81a4cd30";
 
+/// AE title of the DIMSE service.
+pub const AE_TITLE: &str = "ORTHANC";
+
 #[derive(Debug)]
 pub struct Orthanc {
     container: String,
     root: String,
+    dimse: String,
 }
 
 impl Orthanc {
@@ -24,14 +28,23 @@ impl Orthanc {
             "--rm",
             "-p",
             "127.0.0.1::8042",
+            "-p",
+            "127.0.0.1::4242",
             "-e",
             "DICOM_WEB_PLUGIN_ENABLED=true",
             "-e",
             "ORTHANC__AUTHENTICATION_ENABLED=false",
+            "-e",
+            "ORTHANC__DICOM_ALWAYS_ALLOW_FIND=true",
+            "-e",
+            "ORTHANC__DICOM_ALWAYS_ALLOW_GET=true",
+            "-e",
+            "ORTHANC__DEFAULT_ENCODING=Utf8",
             IMAGE,
         ]);
         let server = Self {
             root: format!("http://{}", docker(&["port", &container, "8042/tcp"])),
+            dimse: docker(&["port", &container, "4242/tcp"]),
             container,
         };
         let http = reqwest::Client::new();
@@ -51,6 +64,15 @@ impl Orthanc {
     /// Root of the DICOMweb service.
     pub fn dicomweb(&self) -> String {
         format!("{}/dicom-web", self.root)
+    }
+
+    /// Host and port of the DIMSE service, whose AE title is [`AE_TITLE`].
+    pub fn dimse(&self) -> (String, u16) {
+        let (host, port) = self
+            .dimse
+            .rsplit_once(':')
+            .expect("docker port gives host:port");
+        (host.to_owned(), port.parse().expect("port number"))
     }
 
     async fn ready(&self, http: &reqwest::Client) {

@@ -15,6 +15,7 @@ clap = { workspace = true, features = ["derive"] }
 dicomfs-cache.workspace = true
 dicomfs-core.workspace = true
 dicomfs-dicomweb.workspace = true
+dicomfs-dimse.workspace = true
 dicomfs-testkit = { workspace = true, optional = true }
 dicomfs-vfs.workspace = true
 fuser.workspace = true

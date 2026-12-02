@@ -13,13 +13,23 @@ use crate::Archive;
 
 const ALL: usize = 10_000;
 
+/// How exactly a backend returns stored files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fidelity {
+    /// The stored file, byte for byte.
+    Bytes,
+    /// The stored data set in the stored transfer syntax, with a file meta group of the
+    /// backend's own.
+    DataSet,
+}
+
 /// Runs the whole suite. The archive must be the standard fixture.
-pub async fn run(b: &dyn Backend, a: &Archive) {
+pub async fn run(b: &dyn Backend, a: &Archive, fidelity: Fidelity) {
     patients(b, a).await;
     studies(b, a).await;
     patterns(b).await;
     hierarchy(b, a).await;
-    fetch(b, a).await;
+    fetch(b, a, fidelity).await;
 }
 
 async fn patients(b: &dyn Backend, a: &Archive) {
@@ -176,13 +186,20 @@ async fn hierarchy(b: &dyn Backend, a: &Archive) {
     );
 }
 
-async fn fetch(b: &dyn Backend, a: &Archive) {
+async fn fetch(b: &dyn Backend, a: &Archive, fidelity: Fidelity) {
     for key in a.keys() {
         let mut out = Vec::new();
         let n = b.fetch(&key, &mut out).await.expect("fetch");
         let expected = a.content(&key).expect("archive content");
         assert_eq!(n, out.len() as u64, "reported size of {}", key.instance);
-        assert!(out == *expected, "content of {} differs", key.instance);
+        match fidelity {
+            Fidelity::Bytes => assert!(out == *expected, "content of {} differs", key.instance),
+            Fidelity::DataSet => assert!(
+                same_data_set(&out, &expected),
+                "data set of {} differs",
+                key.instance
+            ),
+        }
     }
     let first = a.keys().into_iter().next().expect("fixture has instances");
     let missing = InstanceKey {
@@ -196,6 +213,22 @@ async fn fetch(b: &dyn Backend, a: &Archive) {
     );
 }
 
+/// Whether two Part 10 files hold the same data set in the same transfer syntax for the
+/// same instance. Other file meta attributes can differ.
+pub fn same_data_set(a: &[u8], b: &[u8]) -> bool {
+    let open = |bytes: &[u8]| {
+        dicom_object::OpenFileOptions::new()
+            .from_reader(bytes.get(128..).unwrap_or_default())
+            .ok()
+    };
+    let (Some(a), Some(b)) = (open(a), open(b)) else {
+        return false;
+    };
+    a.meta().transfer_syntax() == b.meta().transfer_syntax()
+        && a.meta().media_storage_sop_instance_uid() == b.meta().media_storage_sop_instance_uid()
+        && a.into_inner() == b.into_inner()
+}
+
 fn fixture_uids(ns: &[u32]) -> Vec<String> {
     let mut u: Vec<String> = ns.iter().map(|&n| crate::fixture::study_uid(n)).collect();
     u.sort();
@@ -204,4 +237,38 @@ fn fixture_uids(ns: &[u32]) -> Vec<String> {
 
 fn uid(s: &str) -> Uid {
     Uid::parse(s).expect("valid UID")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rewritten(file: &[u8], f: impl FnOnce(&mut dicom_object::FileMetaTable)) -> Vec<u8> {
+        let mut o = dicom_object::OpenFileOptions::new()
+            .from_reader(&file[128..])
+            .expect("fixture file");
+        o.update_meta(f);
+        let mut out = Vec::new();
+        o.write_all(&mut out).expect("write");
+        out
+    }
+
+    #[test]
+    fn data_set_comparison_ignores_only_other_meta_attributes() {
+        let a = Archive::standard();
+        let keys = a.keys();
+        let x = a.content(&keys[0]).expect("content");
+        let y = a.content(&keys[1]).expect("content");
+        assert!(same_data_set(&x, &x));
+        assert!(!same_data_set(&x, &y));
+        assert!(!same_data_set(&x, b"not a file"));
+        let other_implementation = rewritten(&x, |m| {
+            m.implementation_class_uid = "2.25.1".into();
+            m.implementation_version_name = Some("OTHER".into());
+        });
+        assert!(other_implementation[..] != x[..]);
+        assert!(same_data_set(&x, &other_implementation));
+        let other_syntax = rewritten(&x, |m| m.transfer_syntax = "1.2.840.10008.1.2\0".into());
+        assert!(!same_data_set(&x, &other_syntax));
+    }
 }

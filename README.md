@@ -1,7 +1,8 @@
 # dicomfs
 
 dicomfs is a FUSE filesystem for Linux.
-It shows the patients, studies, series and instances of a DICOMweb server as a read-only directory tree.
+It shows the patients, studies, series and instances of a DICOM server as a read-only directory tree.
+It connects to the server through DICOMweb or DIMSE.
 Normal tools such as `ls`, `cp`, `find`, `tar` and DICOM viewers can read the instances as `.dcm` files.
 
 ## Patient data warning
@@ -14,6 +15,8 @@ The mounted tree and the optional disk cache contain protected health informatio
   Put it on an encrypted volume, or do not use it.
 - Plain `http` is refused for hosts other than the loopback interface, because patient data and the token would cross the network unencrypted.
   `--allow-insecure-http` removes this protection.
+- DIMSE has no encryption, and the peer knows dicomfs only by its AE title.
+  Use DIMSE on trusted networks only; dicomfs logs a warning for a host other than loopback.
 - dicomfs does not log patient names or IDs.
   Error messages leave out the request URL, because its query can hold patient data.
   The startup log shows the service root URL.
@@ -33,6 +36,24 @@ It then unmounts.
 
 The token comes from `--token-file` or from the environment variable `DICOMFS_TOKEN`.
 A token file must be a regular file of yours that only you can read (`chmod 600`).
+
+### DIMSE
+
+A DIMSE peer (a PACS that speaks the classic DICOM network protocol) is an alternative to DICOMweb:
+
+```sh
+target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 104 --called-ae PACS
+```
+
+- The peer must offer Study Root C-FIND and C-GET.
+  It must know the AE title of dicomfs (`--calling-ae`, default `DICOMFS`) and allow C-GET to it.
+  dicomfs does not listen on a port; it receives instances through C-GET on its own association.
+- The peer must answer C-FIND in a character set that can show the names, such as `ISO_IR 192` (UTF-8).
+  For Orthanc, set `DefaultEncoding` to `Utf8`.
+  Otherwise the peer can drop characters that its character set does not have.
+- A file from a DIMSE peer has the data set and the transfer syntax that the peer sends, with a file meta group from dicomfs.
+  So its bytes can differ from the bytes of the stored file.
+- With both `--dicomweb-url` and `--dimse-host`, dicomfs uses DICOMweb and logs that the DIMSE settings are unused.
 
 ## Layout
 
@@ -130,9 +151,13 @@ It is off by default.
 | `--dicomweb-url URL` | none | Root of the DICOMweb service |
 | `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token (mode 0600) |
 | `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots; only you or root may write to the file |
-| `--request-timeout TIME` | 30s | Limit of one search, and of each wait for data during a retrieve |
-| `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response |
+| `--request-timeout TIME` | 30s | Limit of one search (DIMSE: of each wait for a message), and of each wait for data during a retrieve |
+| `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response (DIMSE: of all matches of one C-FIND) |
 | `--allow-insecure-http` | off | Allows plain http to hosts other than loopback |
+| `--dimse-host HOST` | none | Host of the DIMSE peer; needs `--called-ae` |
+| `--dimse-port PORT` | 104 | Port of the DIMSE peer |
+| `--called-ae TITLE` | none | AE title of the DIMSE peer |
+| `--calling-ae TITLE` | DICOMFS | AE title of dicomfs |
 | `--listing-limit N` | 5000 | Most records one listing shows |
 | `--date-range FIRST..=LAST` | 1990..=current year | Years in `dates/` |
 | `--timezone ZONE` | system zone | IANA zone of DICOM times without an offset |
@@ -162,6 +187,10 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
 - The YAML view parses instances with dicom-rs.
   A damaged length field in an instance can make dicom-rs reserve up to 4 GiB before it fails.
   dicomfs logs the error text of dicom-rs for such an instance as it is.
+- DIMSE: dicomfs uses the Study Root model only, and retrieves with C-GET only (no C-MOVE).
+  It has no TLS.
+  When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
+  A retrieve first asks the peer for the SOP class of the instance, so it uses two associations.
 - dicomfs reads only; `upload/` is a design for a later version.
 
 ## Tests

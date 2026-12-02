@@ -13,6 +13,7 @@ publish = false
 dicomfs-cache = { path = "crates/dicomfs-cache" }
 dicomfs-core = { path = "crates/dicomfs-core" }
 dicomfs-dicomweb = { path = "crates/dicomfs-dicomweb" }
+dicomfs-dimse = { path = "crates/dicomfs-dimse" }
 dicomfs-testkit = { path = "crates/dicomfs-testkit" }
 dicomfs-vfs = { path = "crates/dicomfs-vfs" }
 async-trait = "0.1.92"
@@ -22,6 +23,8 @@ dicom-core = "0.10.1"
 dicom-dictionary-std = "0.10.1"
 dicom-json = "0.10.1"
 dicom-object = "0.10.1"
+dicom-transfer-syntax-registry = { version = "0.10.1", default-features = false }
+dicom-ul = { version = "0.10.1", features = ["async"] }
 fuser = "0.19.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 jiff = "1.1.0"

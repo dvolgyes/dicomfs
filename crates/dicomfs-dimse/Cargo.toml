@@ -1,0 +1,29 @@
+[package]
+name = "dicomfs-dimse"
+description = "DIMSE (C-FIND, C-GET) backend for dicomfs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dicom-core.workspace = true
+dicom-dictionary-std.workspace = true
+dicom-object.workspace = true
+dicom-transfer-syntax-registry.workspace = true
+dicom-ul.workspace = true
+dicomfs-core.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+dicomfs-dicomweb.workspace = true
+dicomfs-testkit = { workspace = true, features = ["orthanc"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

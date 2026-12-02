@@ -17,5 +17,5 @@ async fn it_orthanc_meets_the_contract() {
         ca: None,
     })
     .expect("loopback http is allowed");
-    contract::run(&b, &Archive::standard()).await;
+    contract::run(&b, &Archive::standard(), contract::Fidelity::Bytes).await;
 }

@@ -1,0 +1,358 @@
+//! The DIMSE backend against a scripted server that misbehaves on purpose.
+
+mod scp;
+
+use std::time::{Duration, Instant};
+
+use dicom_core::VR;
+use dicom_dictionary_std::{tags, uids};
+use dicom_object::InMemDicomObject;
+use dicom_transfer_syntax_registry::entries;
+use dicomfs_core::{Backend, BackendError, DateRange, InstanceKey, PatientKey, StudyQuery, Uid};
+use dicomfs_dimse::{Config, Dimse};
+use jiff::civil::date;
+use scp::{AE_TITLE, Get, Plan, Scp, el, text};
+
+const STUDY: &str = "1.2.826.0.1.1";
+const SERIES: &str = "1.2.826.0.1.1.2";
+const INSTANCE: &str = "1.2.826.0.1.1.2.3";
+
+fn backend(scp: &Scp, called: &str, timeout: Duration, max_listing_bytes: u64) -> Dimse {
+    Dimse::new(Config {
+        host: scp.addr.ip().to_string(),
+        port: scp.addr.port(),
+        called: called.into(),
+        calling: "DICOMFS".into(),
+        timeout,
+        max_listing_bytes,
+    })
+    .expect("valid configuration")
+}
+
+fn client(scp: &Scp) -> Dimse {
+    backend(scp, AE_TITLE, Duration::from_secs(5), 1 << 20)
+}
+
+fn uid(s: &str) -> Uid {
+    Uid::parse(s).expect("UID")
+}
+
+fn study(n: u32, patient: &str) -> InMemDicomObject {
+    InMemDicomObject::from_element_iter([
+        el(tags::STUDY_INSTANCE_UID, VR::UI, format!("{STUDY}.{n}")),
+        el(tags::PATIENT_ID, VR::LO, patient),
+        el(tags::PATIENT_NAME, VR::PN, "DOE^JANE"),
+        el(tags::STUDY_DATE, VR::DA, "20240305"),
+    ])
+}
+
+fn key() -> InstanceKey {
+    InstanceKey {
+        study: uid(STUDY),
+        series: uid(SERIES),
+        instance: uid(INSTANCE),
+    }
+}
+
+fn instance() -> InMemDicomObject {
+    InMemDicomObject::from_element_iter([
+        el(tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE),
+        el(tags::SOP_INSTANCE_UID, VR::UI, INSTANCE),
+        el(tags::STUDY_INSTANCE_UID, VR::UI, STUDY),
+        el(tags::SERIES_INSTANCE_UID, VR::UI, SERIES),
+        el(tags::PATIENT_NAME, VR::PN, "DOE^JANE"),
+        el(tags::PIXEL_DATA, VR::OW, vec![7_u8; 1000]),
+    ])
+}
+
+/// `o` as it reads back after encoding, with odd-length values padded.
+fn encoded(o: &InMemDicomObject) -> InMemDicomObject {
+    let ts = entries::EXPLICIT_VR_LITTLE_ENDIAN.erased();
+    let mut bytes = Vec::new();
+    o.write_dataset_with_ts(&mut bytes, &ts).expect("encode");
+    InMemDicomObject::read_dataset_with_ts(&bytes[..], &ts).expect("decode")
+}
+
+/// The C-FIND answer that names the SOP class of [`instance`].
+fn class() -> Vec<InMemDicomObject> {
+    vec![InMemDicomObject::from_element_iter([
+        el(tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE),
+        el(tags::SOP_INSTANCE_UID, VR::UI, INSTANCE),
+    ])]
+}
+
+#[tokio::test]
+async fn a_rejected_association_is_unavailable() {
+    let scp = Scp::start(Plan::default()).await;
+    let b = backend(&scp, "SOMEONE_ELSE", Duration::from_secs(5), 1 << 20);
+    let err = b.series(&uid(STUDY)).await.expect_err("rejected");
+    assert!(
+        matches!(&err, BackendError::Unavailable(m) if m.contains("rejected")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_server_times_out() {
+    let scp = Scp::start(Plan {
+        silent: true,
+        ..Plan::default()
+    })
+    .await;
+    let b = backend(&scp, AE_TITLE, Duration::from_millis(300), 1 << 20);
+    let start = Instant::now();
+    let err = b.series(&uid(STUDY)).await.expect_err("no answer");
+    assert!(matches!(err, BackendError::Timeout), "{err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_closed_port_is_unavailable() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+    let b = Dimse::new(Config {
+        host: "127.0.0.1".into(),
+        port,
+        called: AE_TITLE.into(),
+        calling: "DICOMFS".into(),
+        timeout: Duration::from_secs(5),
+        max_listing_bytes: 1 << 20,
+    })
+    .expect("valid configuration");
+    let err = b.series(&uid(STUDY)).await.expect_err("refused");
+    assert!(matches!(err, BackendError::Unavailable(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn studies_send_the_conditions_and_skip_invalid_matches() {
+    let mut matches = vec![study(1, "P1"), study(2, "P1")];
+    matches.push(InMemDicomObject::from_element_iter([el(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        "../../etc",
+    )]));
+    matches.push(study(3, "P1*"));
+    let scp = Scp::start(Plan {
+        matches,
+        ..Plan::default()
+    })
+    .await;
+    let q = StudyQuery {
+        patient: Some(PatientKey {
+            id: "P1".into(),
+            issuer: None,
+        }),
+        dates: Some(DateRange {
+            first: date(2024, 3, 1),
+            last: date(2024, 3, 31),
+        }),
+        ..StudyQuery::all(10)
+    };
+    let listing = client(&scp).studies(&q).await.expect("studies");
+    let found: Vec<_> = listing.items.iter().map(|s| s.uid.to_string()).collect();
+    assert_eq!(found, [format!("{STUDY}.1"), format!("{STUDY}.2")]);
+    assert!(!listing.truncated);
+
+    let sent = scp.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(text(&sent[0], tags::QUERY_RETRIEVE_LEVEL), "STUDY");
+    assert_eq!(text(&sent[0], tags::PATIENT_ID), "P1");
+    assert_eq!(text(&sent[0], tags::STUDY_DATE), "20240301-20240331");
+    assert!(sent[0].get(tags::STUDY_DESCRIPTION).is_some(), "return key");
+}
+
+#[tokio::test]
+async fn a_limit_cuts_the_listing() {
+    let scp = Scp::start(Plan {
+        matches: (1..=5).map(|n| study(n, "P1")).collect(),
+        ..Plan::default()
+    })
+    .await;
+    let listing = client(&scp)
+        .studies(&StudyQuery::all(2))
+        .await
+        .expect("studies");
+    assert_eq!(listing.items.len(), 2);
+    assert!(listing.truncated);
+}
+
+#[tokio::test]
+async fn an_unlimited_listing_counts_parent_uids_from_the_query() {
+    let series = InMemDicomObject::from_element_iter([
+        el(tags::SERIES_INSTANCE_UID, VR::UI, SERIES),
+        el(tags::MODALITY, VR::CS, "CT"),
+    ]);
+    let scp = Scp::start(Plan {
+        matches: vec![series],
+        ..Plan::default()
+    })
+    .await;
+    let found = client(&scp).series(&uid(STUDY)).await.expect("series");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].study, uid(STUDY));
+    let sent = scp.requests();
+    assert_eq!(text(&sent[0], tags::QUERY_RETRIEVE_LEVEL), "SERIES");
+    assert_eq!(text(&sent[0], tags::STUDY_INSTANCE_UID), STUDY);
+}
+
+#[tokio::test]
+async fn matches_over_the_byte_limit_fail() {
+    let scp = Scp::start(Plan {
+        matches: (1..=50).map(|n| study(n, "P1")).collect(),
+        ..Plan::default()
+    })
+    .await;
+    let b = backend(&scp, AE_TITLE, Duration::from_secs(5), 1000);
+    let err = b
+        .studies(&StudyQuery::all(100))
+        .await
+        .expect_err("too large");
+    assert!(matches!(err, BackendError::TooLarge), "{err:?}");
+}
+
+#[tokio::test]
+async fn failure_statuses_are_reported() {
+    for (status, unavailable) in [(0xA700, true), (0xFE00, true), (0xC001, false)] {
+        let scp = Scp::start(Plan {
+            matches: vec![study(1, "P1")],
+            find_status: status,
+            ..Plan::default()
+        })
+        .await;
+        let err = client(&scp)
+            .studies(&StudyQuery::all(10))
+            .await
+            .expect_err("failure status");
+        match err {
+            BackendError::Unavailable(_) if unavailable => {}
+            BackendError::Protocol(m) if !unavailable => assert!(m.contains("C001"), "{m}"),
+            e => panic!("status {status:04X}: {e:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fetch_writes_a_part10_file_of_the_sent_data_set() {
+    let scp = Scp::start(Plan {
+        matches: class(),
+        get: Get::Send {
+            data_set: instance(),
+            instance: INSTANCE.into(),
+            copies: 1,
+            status: 0,
+        },
+        ..Plan::default()
+    })
+    .await;
+    let mut out = Vec::new();
+    let n = client(&scp).fetch(&key(), &mut out).await.expect("fetch");
+    assert_eq!(n, out.len() as u64);
+    let file = dicom_object::OpenFileOptions::new()
+        .from_reader(&out[128..])
+        .expect("Part 10 file");
+    assert_eq!(&out[128..132], b"DICM");
+    assert_eq!(
+        file.meta().transfer_syntax().trim_end_matches('\0'),
+        uids::EXPLICIT_VR_LITTLE_ENDIAN
+    );
+    assert_eq!(
+        file.meta()
+            .media_storage_sop_class_uid()
+            .trim_end_matches('\0'),
+        uids::CT_IMAGE_STORAGE
+    );
+    assert_eq!(file.into_inner(), encoded(&instance()));
+
+    let sent = scp.requests();
+    assert_eq!(sent.len(), 2, "a C-FIND for the class, then a C-GET");
+    assert_eq!(text(&sent[1], tags::QUERY_RETRIEVE_LEVEL), "IMAGE");
+    assert_eq!(text(&sent[1], tags::SOP_INSTANCE_UID), INSTANCE);
+}
+
+async fn fetch_error(plan: Plan) -> BackendError {
+    let scp = Scp::start(plan).await;
+    client(&scp)
+        .fetch(&key(), &mut Vec::new())
+        .await
+        .expect_err("fetch fails")
+}
+
+#[tokio::test]
+async fn an_unknown_instance_is_not_found() {
+    let err = fetch_error(Plan::default()).await;
+    assert!(
+        matches!(err, BackendError::NotFound),
+        "no C-FIND match: {err:?}"
+    );
+    let err = fetch_error(Plan {
+        matches: class(),
+        get: Get::Final {
+            status: 0xC000,
+            completed: 0,
+            failed: 0,
+        },
+        ..Plan::default()
+    })
+    .await;
+    assert!(
+        matches!(err, BackendError::NotFound),
+        "no sub-operation: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_sub_operation_is_an_error() {
+    for status in [0xA702, 0xB000] {
+        let err = fetch_error(Plan {
+            matches: class(),
+            get: Get::Final {
+                status,
+                completed: 0,
+                failed: 1,
+            },
+            ..Plan::default()
+        })
+        .await;
+        assert!(
+            matches!(err, BackendError::Unavailable(_)),
+            "{status:04X}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_abort_during_the_retrieve_is_unavailable() {
+    let err = fetch_error(Plan {
+        matches: class(),
+        get: Get::Abort,
+        ..Plan::default()
+    })
+    .await;
+    assert!(matches!(err, BackendError::Unavailable(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_wrong_or_second_instance_is_refused() {
+    for (instance, copies) in [("1.2.826.0.1.9", 1), (INSTANCE, 2)] {
+        let err = fetch_error(Plan {
+            matches: class(),
+            get: Get::Send {
+                data_set: self::instance(),
+                instance: instance.into(),
+                copies,
+                status: 0,
+            },
+            ..Plan::default()
+        })
+        .await;
+        assert!(
+            matches!(err, BackendError::Protocol(_)),
+            "{instance} x{copies}: {err:?}"
+        );
+    }
+}

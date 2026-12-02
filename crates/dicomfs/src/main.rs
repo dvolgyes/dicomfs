@@ -8,6 +8,7 @@ use clap::Parser;
 use dicomfs::Settings;
 use dicomfs_core::{Backend, SystemClock};
 use dicomfs_dicomweb::DicomWeb;
+use dicomfs_dimse::Dimse;
 use dicomfs_vfs::Options;
 use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::signal::unix::{SignalKind, signal};
@@ -77,9 +78,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 }
 
 fn backend(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+    let dimse = args.server.dimse();
     if let Some(config) = args.server.dicomweb(std::env::var("DICOMFS_TOKEN").ok())? {
         let b = DicomWeb::new(config)?;
+        if dimse.is_some() {
+            tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");
+        }
         tracing::info!(backend = %b.id(), "using DICOMweb");
+        return Ok(Arc::new(b));
+    }
+    if let Some(config) = dimse {
+        let b = Dimse::new(config)?;
+        tracing::info!(backend = %b.id(), "using DIMSE");
         return Ok(Arc::new(b));
     }
     fake(args)
@@ -91,10 +101,10 @@ fn fake(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
     if args.fake {
         return Ok(Arc::new(FakeBackend::new(Archive::standard())));
     }
-    Err("no backend selected; give --dicomweb-url or --fake".into())
+    Err("no backend selected; give --dicomweb-url, --dimse-host or --fake".into())
 }
 
 #[cfg(not(feature = "fake"))]
 fn fake(_: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
-    Err("no backend selected; give --dicomweb-url".into())
+    Err("no backend selected; give --dicomweb-url or --dimse-host".into())
 }

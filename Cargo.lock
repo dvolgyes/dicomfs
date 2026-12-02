@@ -573,6 +573,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dicom-ul"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "480cdc430dc66cdfc1d9c30f6302bbf462476cf3e863b580235ad7baa904c214"
+dependencies = [
+ "byteordered",
+ "bytes",
+ "cfg-if",
+ "dicom-encoding",
+ "dicom-transfer-syntax-registry",
+ "snafu",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dicomfs"
 version = "0.1.0"
 dependencies = [
@@ -580,6 +596,7 @@ dependencies = [
  "dicomfs-cache",
  "dicomfs-core",
  "dicomfs-dicomweb",
+ "dicomfs-dimse",
  "dicomfs-testkit",
  "dicomfs-vfs",
  "fuser",
@@ -650,6 +667,25 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "dicomfs-dimse"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dicom-core",
+ "dicom-dictionary-std",
+ "dicom-object",
+ "dicom-transfer-syntax-registry",
+ "dicom-ul",
+ "dicomfs-core",
+ "dicomfs-dicomweb",
+ "dicomfs-testkit",
+ "jiff",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

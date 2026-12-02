@@ -28,7 +28,7 @@ mod tests {
     #[tokio::test]
     async fn fake_backend_meets_the_contract() {
         let a = Archive::standard();
-        contract::run(&FakeBackend::new(a.clone()), &a).await;
+        contract::run(&FakeBackend::new(a.clone()), &a, contract::Fidelity::Bytes).await;
     }
 
     #[test]
