@@ -13,6 +13,10 @@
 //! backend listing per directory. `opendir` always asks the tree, so listing freshness stays
 //! with the layers below.
 //!
+//! An `open` of an instance can start fetching the next instances of its directory into the
+//! memory cache, in the order of the listing the kernel last read; [`crate::ahead`] decides
+//! which, and a semaphore bounds the fetches at once.
+//!
 //! Only the entries of `upload/` change, and only through this mount; they are writable by
 //! the owner (0700 and 0600). They have validity 0 and are never remembered, so a change
 //! shows at once. Every change elsewhere fails with `EROFS`, and a move between `upload/`
@@ -31,7 +35,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs_core::{BackendError, Blob};
+use dicomfs_cache::CachedBackend;
+use dicomfs_core::{BackendError, Blob, InstanceKey};
 use dicomfs_vfs::{Attr, Entry, Kind, Node, Tree};
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -40,9 +45,10 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use nix::libc::{O_APPEND, O_TRUNC};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::Semaphore};
 
 use crate::{
+    ahead::Ahead,
     errno::{errno, refused},
     inodes::{Inodes, Pages, ROOT, Seen},
     writes::Writes,
@@ -61,6 +67,15 @@ pub(crate) struct Setup {
     pub(crate) mounted: SystemTime,
     /// The stores of `upload/`, when it is shown.
     pub(crate) writes: Option<Writes>,
+    /// Read-ahead across the files of a directory, when it is on.
+    pub(crate) prefetch: Option<Prefetch>,
+}
+
+/// Read-ahead of up to `window` files through `cache`; see [`crate::ahead`].
+#[derive(Debug)]
+pub(crate) struct Prefetch {
+    pub(crate) cache: Arc<CachedBackend>,
+    pub(crate) window: usize,
 }
 
 #[derive(Debug)]
@@ -77,6 +92,8 @@ struct Shared {
     owner: (u32, u32),
     mounted: SystemTime,
     writes: Option<Writes>,
+    /// The cache that fetches ahead, and a permit for each fetch at once.
+    prefetch: Option<(Arc<CachedBackend>, Arc<Semaphore>)>,
 }
 
 type Listing = Seen<Arc<[Entry]>>;
@@ -86,6 +103,7 @@ struct State {
     inodes: Inodes,
     dirs: Handles<Listing>,
     files: Handles<Open>,
+    ahead: Ahead,
 }
 
 /// What an open file handle reads.
@@ -129,17 +147,23 @@ struct Answer {
 
 impl Fs {
     pub(crate) fn new(tree: Tree, s: Setup) -> Self {
+        let window = s.prefetch.as_ref().map_or(0, |p| p.window);
         let shared = Shared {
             tree,
             state: Mutex::new(State {
                 inodes: Inodes::new(s.max_idle, s.kernel_ttl),
                 dirs: Handles::new(),
                 files: Handles::new(),
+                ahead: Ahead::new(window),
             }),
             notifier: s.notifier,
             owner: s.owner,
             mounted: s.mounted,
             writes: s.writes,
+            prefetch: s
+                .prefetch
+                .filter(|p| p.window > 0)
+                .map(|p| (p.cache, Arc::new(Semaphore::new(p.window)))),
         };
         Self {
             shared: Arc::new(shared),
@@ -153,6 +177,42 @@ impl Fs {
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.rt.spawn(task);
+    }
+
+    /// Starts fetching the instances after `node` in its directory, when the opens there
+    /// follow the order of the remembered listing. Failures only cost the head start.
+    fn read_ahead(&self, node: &Node) {
+        let Some((cache, permits)) = self.shared.prefetch.clone() else {
+            return;
+        };
+        let Some(dir) = self.shared.tree.parent(node) else {
+            return;
+        };
+        let (ino, keys) = {
+            let mut st = self.shared.state();
+            let Some((ino, list)) = st.inodes.remembered(&dir) else {
+                return;
+            };
+            let hint = st.ahead.hint(ino);
+            let Some(i) = position(&list, node, hint) else {
+                return;
+            };
+            let next = st.ahead.open(ino, i, list.len());
+            (ino, instances(&list[next]))
+        };
+        for key in keys {
+            let (s, cache, permits) = (Arc::clone(&self.shared), cache.clone(), permits.clone());
+            self.spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                match cache.prefetch(&key).await {
+                    Ok(true) => {}
+                    Ok(false) => s.state().ahead.stop(ino),
+                    Err(e) => tracing::debug!(dir = ino, error = %e, "a read-ahead failed"),
+                }
+            });
+        }
     }
 
     /// The snapshot behind a directory handle and the inode of the directory's parent.
@@ -249,6 +309,23 @@ impl Fs {
 
 /// Whether a node can change through this mount: `upload/` and its entries. The adapter
 /// never remembers their attributes or listings.
+/// The position of `node` in `list`, checked first at `hint`.
+fn position(list: &[Entry], node: &Node, hint: Option<usize>) -> Option<usize> {
+    hint.filter(|&h| list.get(h).is_some_and(|e| e.node == *node))
+        .or_else(|| list.iter().position(|e| e.node == *node))
+}
+
+/// The instance files of `entries`.
+fn instances(entries: &[Entry]) -> Vec<InstanceKey> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.node {
+            Node::Instance(_, k) => Some(k.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn volatile(n: &Node) -> bool {
     matches!(n, Node::Upload(_))
 }
@@ -464,6 +541,7 @@ impl Filesystem for Fs {
         let Some(content) = self.shared.tree.file(&node) else {
             return reply.error(Errno::ENOENT);
         };
+        self.read_ahead(&node);
         let s = Arc::clone(&self.shared);
         self.spawn(async move {
             let data = match s.tree.blob(&content).await {

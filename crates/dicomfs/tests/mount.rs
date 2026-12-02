@@ -38,6 +38,7 @@ struct Mounted {
     spool: TempDir,
     max_bytes: u64,
     verify: bool,
+    read_ahead: usize,
 }
 
 /// Mounts with listings that expire at once, so that the backend sees every listing request
@@ -84,6 +85,7 @@ fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<
             .expect("spool"),
         max_bytes: 1 << 30,
         verify: false,
+        read_ahead: 0,
     };
     m.start(limit, cache, disk);
     Some(m)
@@ -115,6 +117,7 @@ impl Mounted {
                 concurrency: 2,
                 verify: self.verify,
             }),
+            read_ahead: self.read_ahead,
         };
         let backend = self.backend.clone();
         let mount = dicomfs::mount(backend, self.dir.path(), settings, self.rt.handle().clone())
@@ -1103,4 +1106,45 @@ fn files_without_an_identity_fail_and_are_never_sent() {
         });
         assert_eq!(m.backend.calls(Op::Store), 0, "verify: {verify}");
     }
+}
+
+#[test]
+fn files_opened_in_order_are_fetched_ahead() {
+    let Some(mut m) = mounted(100) else { return };
+    m.read_ahead = 2;
+    m.start(100, Policy::default(), None);
+    let a = Archive::standard();
+    let keys = a
+        .studies()
+        .into_iter()
+        .flat_map(|s| a.series(&s.uid))
+        .map(|se| a.instances(&se.study, &se.uid))
+        .find(|i| i.len() >= 3)
+        .expect("the fixture has a series of three instances");
+    let k = &keys[0].key;
+    let listed: Vec<PathBuf> = fs::read_dir(m.path(&format!("studies/{}/{}", k.study, k.series)))
+        .expect("read_dir")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    let fetches = || m.backend.calls(Op::Fetch);
+    fs::read(&listed[0]).expect("read");
+    assert_eq!(fetches(), 1, "one open fetches nothing ahead");
+    fs::read(&listed[1]).expect("read");
+    let expected = listed.len().min(4);
+    eventually("the next files are fetched ahead", || fetches() == expected);
+    for p in &listed[2..expected] {
+        let i = keys
+            .iter()
+            .find(|i| m.file(&i.key) == *p)
+            .expect("a listed instance");
+        assert_eq!(
+            fs::read(p).expect("read"),
+            *a.content(&i.key).expect("content")
+        );
+    }
+    assert_eq!(
+        fetches(),
+        expected,
+        "the files fetched ahead were fetched again"
+    );
 }

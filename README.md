@@ -193,6 +193,15 @@ Listings expire:
 So a new study, series or instance shows within these bounds:
 2 minutes in global listings, 1 minute in active scopes, and 1 hour in quiet scopes, plus up to `--kernel-ttl` for a name that the kernel already knows.
 
+### Read-ahead
+
+A reader that opens the files of a directory one after another, as `cp -r` does, waits for one server round trip per file.
+When two opens in a directory are near each other in listing order, dicomfs fetches the next `--read-ahead` files (4) of the listing into the memory cache, so that these waits overlap.
+A single open fetches nothing ahead.
+A file larger than `--memory-max-item` stops read-ahead in its directory, and its transfer stops at that limit.
+With 500 files of 100 KiB to 2 MiB against a local Orthanc, read-ahead 4 makes a cold `cp -r` of a series about 2.5 times faster with DICOMweb and about 3 times faster with DIMSE.
+`--read-ahead 0` turns it off.
+
 ### Disk cache
 
 `--disk-cache DIR` keeps instance content and quiet listings across mounts.
@@ -223,6 +232,7 @@ It is off by default.
 | `--timezone ZONE` | system zone | IANA zone of DICOM times without an offset |
 | `--kernel-ttl TIME` | 60s | How long the kernel keeps names and attributes |
 | `--max-idle-inodes N` | 100000 | Most inode numbers kept for nodes the kernel holds no reference to |
+| `--read-ahead N` | 4 | Most files of a directory fetched ahead of a reader that opens them in order; 0 turns it off |
 | `--global-ttl TIME` | 2m | Validity of global listings |
 | `--active-ttl TIME` | 1m | Validity of scoped listings while active |
 | `--quiet-window TIME` | 1h | Time without a change after which a scope is quiet |
@@ -278,6 +288,7 @@ cargo nextest run --workspace --all-features
   `cargo nextest run -p dicomfs --all-features --release --profile speed`.
   It prints the median speed and the speed of each trial, and fails only when a transfer is incomplete or wrong.
   `DICOMFS_SPEED_FILES` (500 files, with sizes spread on a log scale from 100 KiB to 2 MiB) and `DICOMFS_SPEED_TRIALS` (5) change the load.
+  `DICOMFS_SPEED_READ_AHEAD` (4) sets the read-ahead window of the mount.
   One set of files must fit in the memory cache (512 MiB, about 800 files), else the second `cp -r` also downloads files from the server.
   Orthanc keeps all uploaded files in RAM, about 6.2 GiB with the defaults, so that its disk writes do not disturb the measurement.
 - The mount tests need `/dev/fuse`.

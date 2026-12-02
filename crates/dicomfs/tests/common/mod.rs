@@ -28,6 +28,7 @@ pub(crate) fn settings(upload: Option<Uploading>) -> Settings {
         disk: None,
         clock: Arc::new(SystemClock),
         upload,
+        read_ahead: 0,
     }
 }
 

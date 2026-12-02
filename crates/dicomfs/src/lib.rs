@@ -1,5 +1,6 @@
 //! dicomfs: a FUSE view of a DICOM archive, read-only except for `upload/`.
 
+mod ahead;
 mod errno;
 mod fs;
 mod inodes;

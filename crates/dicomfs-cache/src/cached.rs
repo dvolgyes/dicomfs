@@ -336,6 +336,35 @@ impl CachedBackend {
     fn activity(&self) -> MutexGuard<'_, Activity> {
         self.activity.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Fetches the content of `key` into memory before a reader asks for it, and returns
+    /// whether memory holds it. Content larger than the item limit is not kept: its
+    /// transfer stops at the limit. A reader that asks during the transfer waits for it.
+    pub async fn prefetch(&self, key: &InstanceKey) -> Result<bool, BackendError> {
+        let k = Key::Content(key.clone());
+        if self.held(&k).is_some() {
+            return Ok(true);
+        }
+        let _turn = self.store.turn(&k).await;
+        if self.held(&k).is_some() || self.unshelve(&k).await.is_some() {
+            return Ok(true);
+        }
+        let mut copy = Capped {
+            data: Vec::new(),
+            room: usize::try_from(self.store.room()).unwrap_or(usize::MAX),
+            over: false,
+        };
+        match self.inner.fetch(key, &mut copy).await {
+            Ok(_) => {
+                let mut c = copy.data;
+                c.shrink_to_fit();
+                self.hold(k, key, Arc::new(c)).await;
+                Ok(true)
+            }
+            Err(_) if copy.over => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn fingerprint(v: &Value) -> u64 {
@@ -427,6 +456,39 @@ async fn write(c: &[u8], sink: &mut Sink<'_>) -> Result<u64, BackendError> {
     sink.write_all(c).await?;
     sink.flush().await?;
     Ok(c.len() as u64)
+}
+
+/// Collects at most `room` bytes; a write past them fails and sets `over`.
+struct Capped {
+    data: Vec<u8>,
+    room: usize,
+    over: bool,
+}
+
+impl AsyncWrite for Capped {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.data.len() + buf.len() > self.room {
+            self.over = true;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "content above the item limit",
+            )));
+        }
+        self.data.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Writes through to a sink and keeps a copy while the copy fits in `room` bytes.
@@ -1112,6 +1174,44 @@ mod tests {
 
         assert_eq!(item.key, key);
         assert_eq!(r.fetch(&key).await, new);
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn prefetched_content_is_held_for_the_next_read() {
+        let r = rig(Policy::default());
+        let a = Archive::standard();
+        let key = a.keys().remove(0);
+        assert!(r.cache.prefetch(&key).await.expect("prefetch"));
+        assert!(r.cache.prefetch(&key).await.expect("prefetch"));
+        let held = r.cache.blob(&key).await.expect("blob");
+        assert_eq!(*held, *a.content(&key).expect("content"));
+        assert_eq!(r.fake.calls(Op::Fetch), 1);
+    }
+
+    #[tokio::test]
+    async fn prefetch_stops_at_the_item_limit_and_keeps_nothing() {
+        let a = Archive::standard();
+        let key = a.keys().remove(0);
+        let size = a.content(&key).expect("content").len() as u64;
+        let r = rig(Policy {
+            memory_max_item: OVERHEAD + size - 1,
+            ..Policy::default()
+        });
+        assert!(!r.cache.prefetch(&key).await.expect("prefetch"));
+        assert_eq!(r.fetch(&key).await, *a.content(&key).expect("content"));
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn prefetch_errors_are_reported_and_not_kept() {
+        let r = rig(Policy::default());
+        let key = Archive::standard().keys().remove(0);
+        r.fake
+            .set_failure(Op::Fetch, Some(|| BackendError::Unavailable("down".into())));
+        assert!(r.cache.prefetch(&key).await.is_err());
+        r.fake.set_failure(Op::Fetch, None);
+        r.fetch(&key).await;
         assert_eq!(r.fake.calls(Op::Fetch), 2);
     }
 }

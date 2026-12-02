@@ -67,6 +67,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         disk: args.cache.disk(),
         clock: Arc::new(SystemClock),
         upload,
+        read_ahead: args.read_ahead,
     };
     let rt = tokio::runtime::Runtime::new()?;
     let mut mount = dicomfs::mount(backend, &args.mountpoint, settings, rt.handle().clone())?;

@@ -4,10 +4,11 @@
 //! Need Docker, `/dev/fuse` and a release build; run in the `speed` profile. The tests check
 //! that every transfer is complete and correct, and print the speeds to stderr; they do not
 //! fail on a slow result. The file sizes spread evenly on a log scale from 100 KiB to 2 MiB.
-//! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load. The second `cp -r` reads
-//! from the memory cache only while one set of files fits in it. Parallel transfers get the
-//! files in turn, so each gets the same mix of sizes. Orthanc keeps all files of all trials in
-//! RAM, so that its disk writes do not disturb the measurement.
+//! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load, and
+//! `DICOMFS_SPEED_READ_AHEAD` the read-ahead window (default 4, as the CLI). The second `cp -r`
+//! reads from the memory cache only while one set of files fits in it. Parallel transfers get
+//! the files in turn, so each gets the same mix of sizes. Orthanc keeps all files of all trials
+//! in RAM, so that its disk writes do not disturb the measurement.
 
 #![allow(clippy::missing_panics_doc, clippy::print_stderr)]
 
@@ -42,6 +43,7 @@ const LARGEST: f64 = 2.0 * MIB;
 struct Load {
     files: u32,
     trials: u32,
+    read_ahead: u32,
 }
 
 impl Load {
@@ -49,12 +51,13 @@ impl Load {
         let get = |name: &str, default: u32| {
             std::env::var(name).map_or(default, |v| {
                 v.parse()
-                    .unwrap_or_else(|_| panic!("{name} must be a positive integer"))
+                    .unwrap_or_else(|_| panic!("{name} must be a whole number"))
             })
         };
         let load = Self {
             files: get("DICOMFS_SPEED_FILES", 500),
             trials: get("DICOMFS_SPEED_TRIALS", 5),
+            read_ahead: get("DICOMFS_SPEED_READ_AHEAD", 4),
         };
         assert!(
             load.files > 0 && load.trials > 0,
@@ -281,6 +284,7 @@ impl<B: Backend + Upload + 'static> Bench<B> {
                 limit: usize::try_from(self.load.files).expect("file count") + 10,
                 ..base.tree
             },
+            read_ahead: usize::try_from(self.load.read_ahead).expect("read-ahead window"),
             ..base
         };
         dicomfs::mount(self.b.clone(), at, s, self.rt.handle().clone()).expect("mount")

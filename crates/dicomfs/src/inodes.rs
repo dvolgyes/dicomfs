@@ -176,6 +176,14 @@ impl Inodes {
         (!left.is_zero()).then_some(left)
     }
 
+    /// The inode of directory `dir` and the listing last remembered for it, whatever its
+    /// age, for hints only.
+    pub(crate) fn remembered(&self, dir: &Node) -> Option<(u64, Arc<[Entry]>)> {
+        let ino = *self.by_node.get(dir)?;
+        let l = self.slots.get(&ino)?.listing.as_ref()?;
+        Some((ino, Arc::clone(&l.value)))
+    }
+
     /// The inode the kernel now holds one more reference to.
     pub(crate) fn lookup(&mut self, node: Node) -> u64 {
         let ino = self.ino(node);
@@ -397,5 +405,11 @@ mod tests {
         t.set_listing(ROOT, Seen { at, value });
         assert!(t.listing(ROOT, at + Duration::from_secs(9)).is_some());
         assert!(t.listing(ROOT, at + TTL).is_none());
+        assert_eq!(
+            t.remembered(&Node::Root).map(|(ino, _)| ino),
+            Some(ROOT),
+            "a hint outlives the validity"
+        );
+        assert!(t.remembered(&study(1)).is_none());
     }
 }

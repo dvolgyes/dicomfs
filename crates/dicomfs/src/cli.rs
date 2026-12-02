@@ -63,6 +63,10 @@ pub(crate) struct MountArgs {
     /// Most inode numbers kept for nodes the kernel holds no reference to.
     #[arg(long, default_value_t = 100_000)]
     pub(crate) max_idle_inodes: usize,
+    /// Most files of a directory fetched ahead of a reader that opens them in order, as
+    /// `cp -r` does; 0 turns read-ahead off.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) read_ahead: usize,
     /// Shows `upload/`: files written there are stored on the server. Without it the mount is
     /// read-only.
     #[arg(long)]

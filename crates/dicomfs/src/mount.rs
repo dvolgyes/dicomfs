@@ -15,7 +15,7 @@ use fuser::{Config, MountOption, Session, SessionUnmounter};
 use tokio::{runtime::Handle, sync::oneshot};
 
 use crate::{
-    fs::{Fs, Setup},
+    fs::{Fs, Prefetch, Setup},
     writes::{Uploading, Writes},
 };
 
@@ -35,6 +35,9 @@ pub struct Settings {
     /// Shows `upload/`, whose files are stored as given here. Without it the mount is
     /// read-only.
     pub upload: Option<Uploading>,
+    /// Most files of a directory fetched ahead of a reader that opens them in order; 0 turns
+    /// read-ahead off.
+    pub read_ahead: usize,
 }
 
 /// A mounted filesystem. Dropping it unmounts.
@@ -73,10 +76,14 @@ pub fn mount(
     let writes = match settings.upload {
         Some(u) => {
             tree = tree.with_uploads();
-            Some(Writes::new(u, tree.clone(), cached)?)
+            Some(Writes::new(u, tree.clone(), Arc::clone(&cached))?)
         }
         None => None,
     };
+    let prefetch = (settings.read_ahead > 0).then_some(Prefetch {
+        cache: cached,
+        window: settings.read_ahead,
+    });
     let notifier = Arc::new(OnceLock::new());
     let setup = Setup {
         rt,
@@ -89,6 +96,7 @@ pub fn mount(
         max_idle: settings.max_idle,
         mounted,
         writes,
+        prefetch,
     };
     let fs = Fs::new(tree, setup);
     let mut config = Config::default();
