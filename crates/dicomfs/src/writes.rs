@@ -329,3 +329,33 @@ fn private(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).expect("stat").mode() & 0o7777
+    }
+
+    #[test]
+    fn the_spool_is_a_directory_only_the_user_can_access() {
+        let t = tempfile::tempdir().expect("temporary directory");
+        let new = t.path().join("a/b");
+        private(&new).expect("a new spool");
+        assert_eq!(mode(&new), 0o700);
+        private(&new).expect("an existing private spool");
+
+        for open in [0o750, 0o705, 0o777] {
+            fs::set_permissions(&new, fs::Permissions::from_mode(open)).expect("chmod");
+            let e = private(&new).expect_err("a spool that others can access");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{open:o}");
+        }
+        let file = t.path().join("file");
+        fs::write(&file, b"").expect("file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(private(&file).is_err(), "a file is no spool");
+    }
+}
