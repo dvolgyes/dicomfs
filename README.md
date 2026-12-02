@@ -51,9 +51,8 @@ scripts/build-static.sh
 - The script builds dicomfs for the architecture of the machine with the musl C library, in a pinned Rust Alpine image in docker, and prints the path of the binary.
 - All Rust and C dependencies, including the TLS library (aws-lc) and the C library, are in the binary.
   The script fails if the binary needs a shared library.
-- The static binary uses the mimalloc allocator, because the musl allocator made uploads about a third slower than the glibc build.
-  With mimalloc, uploads are about as fast as with glibc, and downloads are 0 % to 15 % slower, depending on the backend and the benchmark run.
-  The daemon uses more memory: about 600 MiB against 340 MiB for one `cp -r` of 500 files.
+- The static binary uses the memory allocator of musl, so that it has no further dependency.
+  This allocator gives large buffers back to the kernel at once, so the static binary is slower than a glibc build: uploads by about 25 % to 35 %, downloads by up to about 15 %.
 - The binary runs on Linux of the same architecture, without Rust or other libraries.
   It still needs the program `fusermount3` (package `fuse3` on most distributions), because a user without root privileges mounts a FUSE filesystem through it.
 - A tag `v<version>` makes the release workflow build the x86_64 and aarch64 binaries and put them, with their SHA-256 sums, in a draft GitHub release.
