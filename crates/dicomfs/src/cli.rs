@@ -19,10 +19,19 @@ use jiff::{Span, SpanRelativeTo, tz::TimeZone};
 use reqwest::Url;
 
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    arg_required_else_help = true,
+    args_conflicts_with_subcommands = true,
+    after_help = "License: BSD-3-Clause, with third-party parts; `dicomfs --license` prints all notices."
+)]
 pub(crate) struct Cli {
+    /// Prints the license of dicomfs and the licenses of the third-party code in it.
+    #[arg(long)]
+    pub(crate) license: bool,
     #[command(subcommand)]
-    pub(crate) command: Command,
+    pub(crate) command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -425,6 +434,7 @@ mod tests {
         Cli::try_parse_from([&["dicomfs"], args].concat())
             .expect("parses")
             .command
+            .expect("a command")
     }
 
     fn mount(extra: &[&str]) -> MountArgs {

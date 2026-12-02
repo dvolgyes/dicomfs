@@ -2,7 +2,7 @@
 
 mod cli;
 
-use std::{error::Error, process::ExitCode, sync::Arc, time::SystemTime};
+use std::{error::Error, io::Write, process::ExitCode, sync::Arc, time::SystemTime};
 
 use clap::Parser;
 use dicomfs::Settings;
@@ -32,8 +32,19 @@ fn main() -> ExitCode {
     }
 }
 
+const LICENSE: &str = include_str!("../../../LICENSE");
+/// Written by `scripts/third-party-notices.sh`.
+const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
-    let args = match cli.command {
+    if cli.license {
+        let mut out = std::io::stdout().lock();
+        return match write!(out, "{LICENSE}\n{NOTICES}").and_then(|()| out.flush()) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let args = match cli.command.ok_or("give a command; see --help")? {
         Command::Mount(args) => *args,
         Command::Cache(CacheCommand::Clear { disk_cache }) => {
             dicomfs_cache::clear(&disk_cache)?;

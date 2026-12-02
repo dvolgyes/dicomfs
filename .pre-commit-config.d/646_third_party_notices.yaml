@@ -1,0 +1,13 @@
+---
+ci:
+  skip: [third-party-notices]
+
+repos:
+  - repo: local
+    hooks:
+      - id: third-party-notices
+        name: THIRD-PARTY-NOTICES.txt is current (cargo about)
+        entry: scripts/third-party-notices.sh --check
+        language: system
+        files: ^(Cargo\.lock|about\.(toml|hbs)|rust-toolchain\.toml|licenses/.*|THIRD-PARTY-NOTICES\.txt|scripts/third-party-notices\.sh)$
+        pass_filenames: false

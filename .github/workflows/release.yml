@@ -33,6 +33,7 @@ jobs:
             echo "::error::the tag $GITHUB_REF_NAME is not v$version of Cargo.toml"
             exit 1
           fi
+      - run: rustup toolchain install
       - name: Build and package
         env:
           ARCH: ${{ matrix.arch }}
@@ -40,7 +41,8 @@ jobs:
           bin=$(scripts/build-static.sh)
           name=dicomfs-$GITHUB_REF_NAME-$ARCH-linux-musl
           mkdir -p "dist/$name"
-          cp "$bin" LICENSE README.md "dist/$name/"
+          cp "$bin" LICENSE THIRD-PARTY-NOTICES.txt README.md "dist/$name/"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "dist/$name/rust-std-COPYRIGHT-library.html"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

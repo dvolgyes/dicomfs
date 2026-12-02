@@ -3,7 +3,7 @@
 # Changes will be overwritten on next `pcm render`.
 
 ci:
-  skip: [tombi-formatter, tombi-linter, cargo-clippy, cargo-clippy-default-features, cargo-fmt, cargo-deny, cargo-shear, cargo-doc, cargo-nextest]
+  skip: [tombi-formatter, tombi-linter, cargo-clippy, cargo-clippy-default-features, cargo-fmt, cargo-deny, cargo-shear, cargo-doc, cargo-nextest, third-party-notices]
 
 repos:
   # Source: 020_no_whitespace_in_filename.yaml [project]
@@ -216,6 +216,16 @@ repos:
         entry: cargo nextest run --workspace --all-features --locked --no-tests=pass
         language: system
         files: (^|/)(Cargo\.(toml|lock)|.*\.rs|nextest\.toml)$|/proptest-regressions/
+        pass_filenames: false
+
+  # Source: 646_third_party_notices.yaml [project]
+  - repo: local
+    hooks:
+      - id: third-party-notices
+        name: THIRD-PARTY-NOTICES.txt is current (cargo about)
+        entry: scripts/third-party-notices.sh --check
+        language: system
+        files: ^(Cargo\.lock|about\.(toml|hbs)|rust-toolchain\.toml|licenses/.*|THIRD-PARTY-NOTICES\.txt|scripts/third-party-notices\.sh)$
         pass_filenames: false
 
   # Source: 900_shfmt.yaml [project]

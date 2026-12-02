@@ -1,3 +1,6 @@
+[files]
+extend-exclude = ["THIRD-PARTY-NOTICES.txt", "licenses/"]
+
 [default.extend-identifiers]
 PN = "PN"
 
