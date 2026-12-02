@@ -8,6 +8,7 @@ pub mod naming;
 mod node;
 pub mod time;
 mod tree;
+pub mod upload;
 pub mod yaml;
 
 pub use node::{Anchor, Attr, Content, Entry, Kind, Node};
