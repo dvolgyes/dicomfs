@@ -1,5 +1,5 @@
 [profile.default]
-default-filter = "not test(/^it_/)"
+default-filter = "not test(/^it_/) and not test(/(^|::)fuzz_/)"
 fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 4 }
 
@@ -8,3 +8,9 @@ default-filter = "all()"
 fail-fast = false
 test-threads = 1
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.fuzz]
+default-filter = "test(/(^|::)fuzz_/)"
+fail-fast = false
+test-threads = 1
+slow-timeout = { period = "300s" }

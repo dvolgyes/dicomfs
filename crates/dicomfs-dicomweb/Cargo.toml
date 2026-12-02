@@ -26,7 +26,9 @@ tracing.workspace = true
 [dev-dependencies]
 dicomfs-testkit = { workspace = true, features = ["orthanc"] }
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tokio-rustls.workspace = true
 wiremock.workspace = true
 
 [lints]

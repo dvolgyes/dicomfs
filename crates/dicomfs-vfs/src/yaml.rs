@@ -494,4 +494,25 @@ mod tests {
         assert_eq!(time("1015.5"), "1015.5");
         assert_eq!(time("10:15:00"), "10:15:00");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn fuzz_damaged_files_render_as_yaml_or_fail(
+            cut in proptest::prelude::any::<proptest::sample::Index>(),
+            flips in proptest::collection::vec(
+                (proptest::prelude::any::<proptest::sample::Index>(), proptest::prelude::any::<u8>()),
+                0..6,
+            ),
+        ) {
+            let mut f = ct();
+            for (i, b) in flips {
+                let at = i.index(f.len());
+                f[at] = b;
+            }
+            f.truncate(cut.index(f.len() + 1));
+            if let Ok(text) = instance(&f, &uid(), ALL) {
+                proptest::prop_assert!(serde_norway::from_str::<Value>(&text).is_ok(), "{text}");
+            }
+        }
+    }
 }

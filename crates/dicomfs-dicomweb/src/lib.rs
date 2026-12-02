@@ -19,7 +19,7 @@ use dicomfs_core::{
 };
 use futures_util::StreamExt;
 use reqwest::{
-    Client, RequestBuilder, Response, StatusCode, Url,
+    Certificate, Client, RequestBuilder, Response, StatusCode, Url,
     header::{self, HeaderValue},
     redirect,
 };
@@ -44,6 +44,8 @@ pub struct Config {
     pub timeout: Duration,
     /// Most bytes of one search response.
     pub max_listing_bytes: u64,
+    /// PEM certificates of authorities trusted in addition to the system roots.
+    pub ca: Option<Vec<u8>>,
     /// Allows plain `http` to hosts other than the loopback interface.
     pub allow_insecure_http: bool,
 }
@@ -80,6 +82,8 @@ pub enum ConfigError {
     InsecureHttp,
     #[error("the token is not a valid HTTP header value")]
     Token,
+    #[error("the CA file holds no valid PEM certificate")]
+    Ca,
     #[error("cannot set up the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
 }
@@ -109,13 +113,19 @@ impl DicomWeb {
         }
         base.set_query(None);
         base.set_fragment(None);
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(config.timeout)
             .read_timeout(config.timeout)
-            .user_agent(concat!("dicomfs/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(ConfigError::Client)?;
+            .user_agent(concat!("dicomfs/", env!("CARGO_PKG_VERSION")));
+        if let Some(pem) = &config.ca {
+            let certs = Certificate::from_pem_bundle(pem).map_err(|_| ConfigError::Ca)?;
+            if certs.is_empty() {
+                return Err(ConfigError::Ca);
+            }
+            builder = builder.tls_certs_merge(certs);
+        }
+        let client = builder.build().map_err(ConfigError::Client)?;
         Ok(Self {
             id: BackendId::new("dicomweb", base.as_str()),
             base,
@@ -401,6 +411,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_listing_bytes: 1 << 20,
             allow_insecure_http: false,
+            ca: None,
         }
     }
 

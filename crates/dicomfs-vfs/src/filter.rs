@@ -141,4 +141,22 @@ mod tests {
             assert_eq!(Filter::parse(bad), None, "{bad:?}");
         }
     }
+
+    proptest::proptest! {
+        #[test]
+        fn accepted_names_hold_bounded_printable_values(
+            name in "\\PC{0,30}|((PatientName|PatientID|Modality|StudyDate|Other)=[ -~\t]{0,70}[,]?){1,3}"
+        ) {
+            if let Some(f) = Filter::parse(&name) {
+                for v in f.patterns.values() {
+                    proptest::prop_assert!(!v.is_empty() && v.len() <= MAX_VALUE);
+                    proptest::prop_assert!(!v.chars().any(|c| c.is_control() || c == '\\'));
+                    proptest::prop_assert!(!v.contains(','));
+                }
+                if let Some(d) = f.dates {
+                    proptest::prop_assert!(d.first <= d.last);
+                }
+            }
+        }
+    }
 }

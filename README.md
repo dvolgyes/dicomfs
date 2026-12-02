@@ -1,0 +1,177 @@
+# dicomfs
+
+dicomfs is a FUSE filesystem for Linux.
+It shows the patients, studies, series and instances of a DICOMweb server as a read-only directory tree.
+Normal tools such as `ls`, `cp`, `find`, `tar` and DICOM viewers can read the instances as `.dcm` files.
+
+## Patient data warning
+
+The mounted tree and the optional disk cache contain protected health information (PHI).
+
+- Only the user who mounts the tree can access it.
+  dicomfs does not set `allow_other`, directories have mode 0500, and files have mode 0400.
+- The disk cache is not encrypted.
+  Put it on an encrypted volume, or do not use it.
+- Plain `http` is refused for hosts other than the loopback interface, because patient data and the token would cross the network unencrypted.
+  `--allow-insecure-http` removes this protection.
+- dicomfs does not log patient names or IDs.
+  Error messages leave out the request URL, because its query can hold patient data.
+  The startup log shows the service root URL.
+
+## Build and mount
+
+dicomfs needs Linux with `/dev/fuse` and `fusermount3`, and Rust 1.95 or newer.
+
+```sh
+cargo build --release
+mkdir -p ~/pacs
+DICOMFS_TOKEN=... target/release/dicomfs mount ~/pacs --dicomweb-url https://pacs.example/dicom-web
+```
+
+The mount stays until dicomfs receives SIGINT (Ctrl-C) or SIGTERM.
+It then unmounts.
+
+The token comes from `--token-file` or from the environment variable `DICOMFS_TOKEN`.
+A token file must be a regular file of yours that only you can read (`chmod 600`).
+
+## Layout
+
+```text
+<mountpoint>/
+  patients/<PatientName>_<PatientID>_<tag>/
+      <StudyDate>_<StudyDescription>_<tag>/
+          <Modality>_<SeriesNumber>_<SeriesDescription>_<tag>/
+              <InstanceNumber>_<SOPInstanceUID>.dcm
+  studies/<StudyInstanceUID>/<SeriesInstanceUID>/<SOPInstanceUID>.dcm
+  dates/<YYYY>/<MM>/<DD>/<study directory>/...
+  query/<Key=Value,...>/<study directory>/...
+```
+
+- `<tag>` is the first 8 hexadecimal digits of the SHA-256 of the UID, or of the patient ID and its issuer.
+  It keeps names unique and stable.
+- Names from the server are made safe: `/`, `\`, NUL and control characters become `_`, and no name is empty, `.`, `..` or longer than 255 bytes.
+- The modification time of a directory or file is the DICOM study, series or acquisition time, not the time of storage on the server.
+- `patients/` and `dates/` show studies through study searches.
+  A listing shows at most `--listing-limit` records.
+  A listing that stops at this limit shows the file `_TRUNCATED_use_dates_or_query`.
+  Use `dates/` or `query/` to get a smaller selection.
+- A file of unknown size shows size 0 until it is first opened.
+  The open reads the full instance, and the real size shows after it.
+  `cp`, `cat`, `tar` and `rsync` read the full content.
+
+### `query/`
+
+`query/` lists nothing.
+A name below it is a search: `Key=Value` conditions separated by commas.
+
+| Key | Selects studies with |
+| -- | -- |
+| `PatientName` | a matching patient name |
+| `PatientID` | a matching patient ID |
+| `AccessionNumber` | a matching accession number |
+| `StudyDescription` | a matching study description |
+| `Modality` | a series of a matching modality |
+| `StudyDate` | a study date `YYYYMMDD`, or in a range `YYYYMMDD-YYYYMMDD` |
+
+- In values other than `StudyDate`, `*` matches any text and `?` matches one character.
+  The server applies the patterns, so its rules apply, for example for upper and lower case in names.
+- A name with an unknown or repeated key, an empty value, a value longer than 64 bytes, a `\`, a control character, or an incomplete date selects nothing.
+  Such a name does not exist, and dicomfs sends no request for it.
+- A value cannot contain a comma.
+
+Quote names in the shell, because `*`, `?`, `^` and spaces have special meanings there:
+
+```sh
+cd 'query/PatientName=DOE*'
+ls 'query/Modality=CT,StudyDate=20240101-20240331'
+```
+
+### YAML view
+
+With `--yaml`, each study directory contains `study.yaml`, each series directory contains `series.yaml`, and each instance has a `.yaml` file next to its `.dcm` file.
+The YAML text is lossy and is for people and tools that read text.
+`--yaml-bulk` sets how binary values such as pixel data show: as base64 text, as length and SHA-256, or not at all.
+
+## Cache and staleness
+
+dicomfs keeps answers in memory, within `--memory-max` bytes.
+The content and properties of an instance do not expire, because a stored instance does not change.
+Listings expire:
+
+| Listing | Valid for | Flag |
+| -- | -- | -- |
+| Not scoped to one patient, study or series (`patients/`, `dates/`, `query/`) | 2 minutes | `--global-ttl` |
+| Scoped (the studies of a patient, the series of a study, the instances of a series), while active | 1 minute | `--active-ttl` |
+| Scoped, while quiet | 1 hour | `--quiet-ttl` |
+
+- A scope is active from its first listing, and after each change that dicomfs sees in it or below it.
+  A scope is quiet after `--quiet-window` (1 hour) without such a change.
+- A changed number of series or instances in a parent listing makes the child listing stale at once.
+- The kernel also keeps names and attributes for up to `--kernel-ttl` (1 minute).
+
+So a new study, series or instance shows within these bounds:
+2 minutes in global listings, 1 minute in active scopes, and 1 hour in quiet scopes, plus up to `--kernel-ttl` for a name that the kernel already knows.
+
+### Disk cache
+
+`--disk-cache DIR` keeps instance content and quiet listings across mounts.
+It is off by default.
+
+- dicomfs creates `DIR` with mode 0700 if it does not exist.
+  An existing `DIR` must belong to you, and others must have no access to it, or dicomfs does not mount.
+- The files hold patient data unencrypted.
+- File names in the cache are SHA-256 values; they contain no server text.
+- `dicomfs cache clear --disk-cache DIR` removes every file of the cache.
+
+## Flags
+
+| Flag | Default | Meaning |
+| -- | -- | -- |
+| `--dicomweb-url URL` | none | Root of the DICOMweb service |
+| `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token (mode 0600) |
+| `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots; only you or root may write to the file |
+| `--request-timeout TIME` | 30s | Limit of one search, and of each wait for data during a retrieve |
+| `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response |
+| `--allow-insecure-http` | off | Allows plain http to hosts other than loopback |
+| `--listing-limit N` | 5000 | Most records one listing shows |
+| `--date-range FIRST..=LAST` | 1990..=current year | Years in `dates/` |
+| `--timezone ZONE` | system zone | IANA zone of DICOM times without an offset |
+| `--kernel-ttl TIME` | 60s | How long the kernel keeps names and attributes |
+| `--max-idle-inodes N` | 100000 | Most inode numbers kept for nodes the kernel holds no reference to |
+| `--global-ttl TIME` | 2m | Validity of global listings |
+| `--active-ttl TIME` | 1m | Validity of scoped listings while active |
+| `--quiet-window TIME` | 1h | Time without a change after which a scope is quiet |
+| `--quiet-ttl TIME` | 1h | Validity of scoped listings while quiet |
+| `--memory-max SIZE` | 512MiB | Most bytes kept in memory |
+| `--memory-max-item SIZE` | 64MiB | Largest single answer kept in memory |
+| `--disk-cache DIR` | off | Directory of the disk cache |
+| `--disk-max SIZE` | 20GiB | Most bytes kept on disk |
+| `--disk-blob-ttl TIME` | 30d | Validity of instance content on disk |
+| `--yaml` | off | Shows the YAML view |
+| `--yaml-bulk MODE` | base64 | `base64`, `summary` or `omit` |
+| `--yaml-max-inline SIZE` | 64MiB | Largest binary value written as base64 |
+
+Times use units, such as `90s`, `5m`, `1h 30m` or `30d`.
+Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
+`RUST_LOG` sets the log level, such as `RUST_LOG=debug`; logs go to stderr.
+
+## Known limits
+
+- An instance is held in memory while it is read, and dicomfs has no size limit for one instance.
+  A very large instance, or a hostile server, can use much memory.
+- The YAML view parses instances with dicom-rs.
+  A damaged length field in an instance can make dicom-rs reserve up to 4 GiB before it fails.
+  dicomfs logs the error text of dicom-rs for such an instance as it is.
+- dicomfs reads only; `upload/` is a design for a later version.
+
+## Tests
+
+```sh
+cargo nextest run --workspace --all-features
+```
+
+- Profile `it` runs the tests against Orthanc in docker:
+  `cargo nextest run --workspace --all-features --profile it -E 'test(/^it_/)'`.
+- Profile `fuzz` runs the slow property tests with damaged input:
+  `PROPTEST_CASES=4000 cargo nextest run --workspace --all-features --profile fuzz`.
+- The mount tests need `/dev/fuse`.

@@ -22,6 +22,7 @@ fn backend(server: &MockServer) -> DicomWeb {
         timeout: Duration::from_millis(500),
         max_listing_bytes: 64 * 1024,
         allow_insecure_http: false,
+        ca: None,
     })
     .expect("loopback http is allowed")
 }
@@ -371,4 +372,29 @@ async fn patterns_reach_the_server_encoded_and_its_matches_stand() {
         raw.contains("StudyDescription=A%26B%3DC%23D+E%3F*%2B%2520"),
         "{raw}"
     );
+}
+
+#[tokio::test]
+async fn transport_errors_leave_out_the_query() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = closed.local_addr().expect("address").port();
+    drop(closed);
+    let web = DicomWeb::new(Config {
+        url: format!("http://127.0.0.1:{port}/dicom-web")
+            .parse()
+            .expect("URL"),
+        token: None,
+        timeout: Duration::from_millis(500),
+        max_listing_bytes: 1024,
+        allow_insecure_http: false,
+        ca: None,
+    })
+    .expect("loopback http is allowed");
+    let mut q = StudyQuery::all(10);
+    q.patterns.insert(Field::PatientName, "PHIMARKER".into());
+    let err = web.studies(&q).await.expect_err("nothing listens");
+    assert!(matches!(err, BackendError::Unavailable(_)), "{err:?}");
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains("PHIMARKER"), "{shown}");
+    assert!(!shown.contains("dicom-web"), "{shown}");
 }

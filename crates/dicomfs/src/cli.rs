@@ -178,6 +178,10 @@ pub(crate) struct ServerArgs {
     /// Without this flag, the token comes from the environment variable `DICOMFS_TOKEN`.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// PEM file of certificate authorities to trust in addition to the system roots. Only
+    /// you or root may write to it.
+    #[arg(long)]
+    ca_file: Option<PathBuf>,
     /// Limit of one search request, and of each wait for data during a retrieve.
     #[arg(long, default_value = "30s", value_parser = duration)]
     request_timeout: Duration,
@@ -209,6 +213,7 @@ impl ServerArgs {
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
             allow_insecure_http: self.allow_insecure_http,
+            ca: self.ca_file.as_deref().map(ca_file).transpose()?,
         }))
     }
 }
@@ -225,6 +230,21 @@ fn token_file(p: &Path) -> Result<String, String> {
         ));
     }
     fs::read_to_string(p).map_err(err)
+}
+
+/// Reads a CA file that no other user can change.
+fn ca_file(p: &Path) -> Result<Vec<u8>, String> {
+    let err = |e: std::io::Error| format!("cannot read the CA file {}: {e}", p.display());
+    let m = fs::metadata(p).map_err(err)?;
+    let me = nix::unistd::getuid().as_raw();
+    if !m.is_file() || m.mode() & 0o022 != 0 || (m.uid() != me && m.uid() != 0) {
+        return Err(format!(
+            "the CA file {} must be a regular file of yours or root's that no other user \
+             can write (chmod go-w)",
+            p.display()
+        ));
+    }
+    fs::read(p).map_err(err)
 }
 
 fn bytes(s: &str) -> Result<u64, String> {
@@ -436,6 +456,29 @@ mod tests {
             .expect_err("readable");
         assert!(e.contains("chmod 600"), "{e}");
         assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn the_ca_file_is_read_unless_others_can_write_it() {
+        let url = "--dicomweb-url=https://pacs.test/web";
+        let c = server(&[url]).dicomweb(None).expect("valid");
+        assert_eq!(c.expect("configured").ca, None);
+
+        let readable = secret(0o644);
+        let flag = format!("--ca-file={}", readable.path().display());
+        let c = server(&[url, &flag]).dicomweb(None).expect("valid");
+        assert_eq!(c.expect("configured").ca.as_deref(), Some(&b"s3cret\n"[..]));
+
+        for mode in [0o664, 0o646] {
+            let writable = secret(mode);
+            let flag = format!("--ca-file={}", writable.path().display());
+            let e = server(&[url, &flag]).dicomweb(None).expect_err("writable");
+            assert!(e.contains("go-w"), "{mode:o}: {e}");
+        }
+        let e = server(&[url, "--ca-file=/nonexistent/ca.pem"])
+            .dicomweb(None)
+            .expect_err("missing");
+        assert!(e.contains("cannot read the CA file"), "{e}");
     }
 
     #[test]

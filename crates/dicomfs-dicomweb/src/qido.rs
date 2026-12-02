@@ -174,4 +174,76 @@ mod tests {
             .expect("text");
         assert_eq!(v, "1.2");
     }
+
+    mod arbitrary {
+        use proptest::prelude::*;
+        use serde_json::{Value, json};
+
+        use super::*;
+
+        const TAGS: &[&str] = &[
+            "0020000D", "0020000E", "00080018", "00080016", "00100010", "00100020", "00100021",
+            "00080020", "00080030", "00080021", "00080031", "00080022", "00080032", "00080060",
+            "00080061", "00200011", "00200013", "0008103E", "00081030", "00201206", "00201208",
+            "00201209", "00080201", "7FE00010", "XYZ",
+        ];
+        const VRS: &[&str] = &[
+            "UI", "PN", "DA", "TM", "DT", "IS", "DS", "LO", "SH", "CS", "SQ", "US", "OB", "XX",
+        ];
+
+        fn scalar() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                any::<String>().prop_map(Value::from),
+                "[0-9.]{0,70}".prop_map(Value::from),
+                "[0-9]{0,14}(\\.[0-9]{0,6})?([+-][0-9]{4})?".prop_map(Value::from),
+                any::<i64>().prop_map(Value::from),
+                any::<f64>().prop_map(Value::from),
+                Just(Value::Null),
+                any::<String>().prop_map(|s| json!({"Alphabetic": s})),
+                Just(json!({"0020000D": {"vr": "UI", "Value": ["1.2"]}})),
+            ]
+        }
+
+        fn object() -> impl Strategy<Value = Value> {
+            let element = (
+                proptest::sample::select(VRS),
+                proptest::collection::vec(scalar(), 0..3),
+                any::<bool>(),
+            )
+                .prop_map(|(vr, values, listed)| {
+                    if listed {
+                        json!({"vr": vr, "Value": values})
+                    } else {
+                        json!({"vr": vr, "Value": values.first().cloned()})
+                    }
+                });
+            proptest::collection::btree_map(proptest::sample::select(TAGS), element, 0..12)
+                .prop_map(|m| m.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        }
+
+        proptest! {
+            #[test]
+            fn search_results_become_records_or_are_skipped(
+                objects in proptest::collection::vec(object(), 0..6)
+            ) {
+                let body = serde_json::to_vec(&objects).expect("JSON");
+                let parsed = records(&body).expect("a JSON array");
+                prop_assert!(parsed.len() <= objects.len());
+                for f in [
+                    |o: &InMemDicomObject| attributes::study(o).map(|s| s.uid),
+                    |o: &InMemDicomObject| attributes::series(o).map(|s| s.uid),
+                    |o: &InMemDicomObject| attributes::instance(o).map(|i| i.key.instance),
+                ] {
+                    prop_assert!(convert(&parsed, f).len() <= parsed.len());
+                }
+            }
+
+            #[test]
+            fn any_body_is_a_list_or_a_positional_error(body in any::<Vec<u8>>()) {
+                if let Err(e) = records(&body) {
+                    prop_assert!(matches!(e, BackendError::Protocol(_)));
+                }
+            }
+        }
+    }
 }

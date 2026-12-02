@@ -41,6 +41,7 @@ fn it_the_mount_serves_the_orthanc_archive() {
         timeout: Duration::from_secs(30),
         max_listing_bytes: 64 << 20,
         allow_insecure_http: false,
+        ca: None,
     })
     .expect("loopback http is allowed");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point");
