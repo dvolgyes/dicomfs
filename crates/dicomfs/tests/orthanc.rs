@@ -48,13 +48,13 @@ fn serves(rt: &tokio::runtime::Runtime, backend: Arc<dyn Backend>, same: fn(&[u8
             tz: TimeZone::UTC,
             mounted: SystemTime::now(),
             yaml: None,
-            upload: false,
         },
         kernel_ttl: Duration::from_secs(1),
         max_idle: 1000,
         cache: Policy::default(),
         disk: None,
         clock: Arc::new(SystemClock),
+        upload: None,
     };
     let mount = dicomfs::mount(backend, dir.path(), settings, rt.handle().clone()).expect("mount");
 

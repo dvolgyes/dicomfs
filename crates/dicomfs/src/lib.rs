@@ -4,6 +4,8 @@ mod errno;
 mod fs;
 mod inodes;
 mod mount;
+mod writes;
 
 pub use dicomfs_cache::{DiskOptions, Policy};
 pub use mount::{Mount, Settings, mount};
+pub use writes::Uploading;

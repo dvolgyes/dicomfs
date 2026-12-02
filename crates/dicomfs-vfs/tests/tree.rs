@@ -30,7 +30,6 @@ fn tree_full(limit: usize, tz: TimeZone, yaml: Option<Yaml>) -> (Arc<FakeBackend
         tz,
         mounted: mounted(),
         yaml,
-        upload: false,
     };
     (fake.clone(), Tree::new(fake, opts))
 }

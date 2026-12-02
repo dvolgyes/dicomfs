@@ -16,7 +16,11 @@
 //! Only the entries of `upload/` change, and only through this mount; they are writable by
 //! the owner (0700 and 0600). They have validity 0 and are never remembered, so a change
 //! shows at once. Every change elsewhere fails with `EROFS`, and a move between `upload/`
-//! and another view with `EXDEV`.
+//! and another view with `EXDEV`. The files of `upload/` open with direct I/O, and their
+//! handles read and write the spool of [`crate::writes`].
+//!
+//! `flush` and `fsync` answer every handle: the kernel stops sending them to a filesystem
+//! that answers `ENOSYS` once, and a close in `upload/` stores through `flush`.
 
 use std::{
     collections::HashMap,
@@ -30,15 +34,18 @@ use std::{
 use dicomfs_core::BackendError;
 use dicomfs_vfs::{Attr, Entry, Kind, Node, Tree};
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
-    KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr,
-    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+    BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+    INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, Owner,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
+use nix::libc::{O_APPEND, O_TRUNC};
 use tokio::runtime::Handle;
 
 use crate::{
     errno::{errno, refused},
     inodes::{Inodes, ROOT, Seen},
+    writes::Writes,
 };
 
 const BLOCK: u32 = 4096;
@@ -52,6 +59,8 @@ pub(crate) struct Setup {
     pub(crate) kernel_ttl: Duration,
     pub(crate) max_idle: usize,
     pub(crate) mounted: SystemTime,
+    /// The stores of `upload/`, when it is shown.
+    pub(crate) writes: Option<Writes>,
 }
 
 #[derive(Debug)]
@@ -67,6 +76,7 @@ struct Shared {
     notifier: Arc<OnceLock<Notifier>>,
     owner: (u32, u32),
     mounted: SystemTime,
+    writes: Option<Writes>,
 }
 
 type Listing = Seen<Arc<[Entry]>>;
@@ -75,10 +85,19 @@ type Listing = Seen<Arc<[Entry]>>;
 struct State {
     inodes: Inodes,
     dirs: Handles<Listing>,
-    files: Handles<Arc<[u8]>>,
+    files: Handles<Open>,
 }
 
-/// Open handles: directory snapshots and file contents.
+/// What an open file handle reads.
+#[derive(Debug, Clone)]
+enum Open {
+    /// The content fetched at open.
+    Data(Arc<[u8]>),
+    /// A file of `upload/`, through its spool. Writes with `append` go to the end.
+    Upload { write: bool, append: bool },
+}
+
+/// Open handles: directory snapshots and files.
 #[derive(Debug)]
 struct Handles<T> {
     next: u64,
@@ -120,6 +139,7 @@ impl Fs {
             notifier: s.notifier,
             owner: s.owner,
             mounted: s.mounted,
+            writes: s.writes,
         };
         Self {
             shared: Arc::new(shared),
@@ -166,6 +186,64 @@ impl Fs {
             Some(_) => reply.error(Errno::EROFS),
             None => reply.error(Errno::ENOENT),
         }
+    }
+
+    /// Stores the file of an `upload/` handle with write access. Other handles have nothing
+    /// to store.
+    fn store(&self, ino: INodeNo, fh: FileHandle, reply: ReplyEmpty) {
+        let (Some(Open::Upload { write: true, .. }), Some(node)) =
+            (self.handle(fh), self.node(ino))
+        else {
+            return reply.ok();
+        };
+        let s = Arc::clone(&self.shared);
+        self.spawn(async move {
+            let done = match s.writes() {
+                Ok(w) => w.flush(ino.0, &node).await,
+                Err(e) => Err(e),
+            };
+            empty(done, reply);
+        });
+    }
+
+    fn handle(&self, fh: FileHandle) -> Option<Open> {
+        self.shared.state().files.open.get(&fh.0).cloned()
+    }
+
+    /// Opens a file of `upload/`. `O_TRUNC` empties it before the reply.
+    fn open_upload(&self, ino: INodeNo, node: Node, flags: OpenFlags, reply: ReplyOpen) {
+        let Ok(w) = self.shared.writes() else {
+            return reply.error(Errno::EROFS);
+        };
+        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let append = flags.0 & O_APPEND != 0;
+        w.attach(ino.0, None);
+        let fh = FileHandle(
+            self.shared
+                .state()
+                .files
+                .insert(Open::Upload { write, append }),
+        );
+        if !(write && flags.0 & O_TRUNC != 0) {
+            return reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO);
+        }
+        let s = Arc::clone(&self.shared);
+        self.spawn(async move {
+            let Ok(w) = s.writes() else {
+                return reply.error(Errno::EROFS);
+            };
+            match w.resize(ino.0, &node, 0).await {
+                Ok(()) => {
+                    s.state().inodes.set_size(ino.0, 0);
+                    reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO);
+                }
+                Err(e) => {
+                    s.state().files.open.remove(&fh.0);
+                    let _ = w.close(ino.0, &node).await;
+                    reply.error(e);
+                }
+            }
+        });
     }
 }
 
@@ -247,6 +325,22 @@ impl Shared {
         reply.entry_with_ttls(&a.attr_ttl, &a.entry_ttl, &a.attr, Generation(0));
     }
 
+    fn writes(&self) -> Result<&Writes, Errno> {
+        self.writes.as_ref().ok_or(Errno::EROFS)
+    }
+
+    /// Replies with the current attributes of `node`.
+    async fn reply_attr(&self, ino: INodeNo, node: &Node, reply: ReplyAttr) {
+        match self.tree.attr(node).await {
+            Ok(Some(a)) => {
+                let a = self.answer(ino.0, &a, Instant::now());
+                reply.attr(&a.attr_ttl, &a.attr);
+            }
+            Ok(None) => reply.error(Errno::ENOENT),
+            Err(e) => reply.error(Shared::failed("getattr", &e)),
+        }
+    }
+
     fn failed(op: &str, e: &BackendError) -> Errno {
         tracing::warn!(op, error = %e, "backend request failed");
         errno(e)
@@ -283,6 +377,13 @@ impl Filesystem for Fs {
             .is_err()
         {
             tracing::info!("the kernel refused READDIRPLUS; listings carry no attributes");
+        }
+        if self.shared.writes.is_some()
+            && config
+                .add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC)
+                .is_err()
+        {
+            tracing::info!("the kernel refused ATOMIC_O_TRUNC; it truncates through setattr");
         }
         config
             .add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS)
@@ -335,16 +436,7 @@ impl Filesystem for Fs {
             return reply.attr(&a.attr_ttl, &a.attr);
         }
         let s = Arc::clone(&self.shared);
-        self.spawn(async move {
-            match s.tree.attr(&node).await {
-                Ok(Some(a)) => {
-                    let a = s.answer(ino.0, &a, Instant::now());
-                    reply.attr(&a.attr_ttl, &a.attr);
-                }
-                Ok(None) => reply.error(Errno::ENOENT),
-                Err(e) => reply.error(Shared::failed("getattr", &e)),
-            }
-        });
+        self.spawn(async move { s.reply_attr(ino, &node, reply).await });
     }
 
     fn open(
@@ -366,6 +458,9 @@ impl Filesystem for Fs {
             Some(Kind::Dir) => return reply.error(Errno::EISDIR),
             None => return reply.error(Errno::ENOENT),
         }
+        if volatile(&node) {
+            return self.open_upload(ino, node, flags, reply);
+        }
         let Some(content) = self.shared.tree.file(&node) else {
             return reply.error(Errno::ENOENT);
         };
@@ -380,7 +475,7 @@ impl Filesystem for Fs {
                 let mut st = s.state();
                 let known = st.inodes.size(ino.0) == Some(len);
                 st.inodes.set_size(ino.0, len);
-                (known, st.files.insert(Arc::from(data)))
+                (known, st.files.insert(Open::Data(Arc::from(data))))
             };
             if known {
                 reply.opened(FileHandle(fh), FopenFlags::empty());
@@ -394,7 +489,7 @@ impl Filesystem for Fs {
     fn read(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         size: u32,
@@ -402,8 +497,28 @@ impl Filesystem for Fs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let Some(data) = self.shared.state().files.open.get(&fh.0).cloned() else {
-            return reply.error(Errno::EBADF);
+        let data = match self.handle(fh) {
+            Some(Open::Data(d)) => d,
+            Some(Open::Upload { .. }) => {
+                let Some(node) = self.node(ino) else {
+                    return reply.error(Errno::ENOENT);
+                };
+                let s = Arc::clone(&self.shared);
+                return self.spawn(async move {
+                    let read = match s.writes() {
+                        Ok(w) => w.read(ino.0, &node, offset, size).await,
+                        Err(e) => Err(e),
+                    };
+                    match read {
+                        Ok((data, len)) => {
+                            s.state().inodes.set_size(ino.0, len);
+                            reply.data(&data);
+                        }
+                        Err(e) => reply.error(e),
+                    }
+                });
+            }
+            None => return reply.error(Errno::EBADF),
         };
         let start = usize::try_from(offset).map_or(data.len(), |o| o.min(data.len()));
         let end =
@@ -411,18 +526,189 @@ impl Filesystem for Fs {
         reply.data(&data[start..end]);
     }
 
+    fn write(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let Some(Open::Upload {
+            write: true,
+            append,
+        }) = self.handle(fh)
+        else {
+            return reply.error(Errno::EBADF);
+        };
+        let Some(node) = self.node(ino) else {
+            return reply.error(Errno::ENOENT);
+        };
+        let data = data.to_vec();
+        let at = (!append).then_some(offset);
+        let s = Arc::clone(&self.shared);
+        self.spawn(async move {
+            let written = match s.writes() {
+                Ok(w) => w.write(ino.0, &node, at, &data).await,
+                Err(e) => Err(e),
+            };
+            match written {
+                Ok(len) => {
+                    s.state().inodes.set_size(ino.0, len);
+                    reply.written(u32::try_from(data.len()).unwrap_or(u32::MAX));
+                }
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    /// Stores a changed file of `upload/` when a handle with write access closes; the store
+    /// error reaches `close`.
+    fn flush(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        self.store(ino, fh, reply);
+    }
+
+    fn fsync(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.store(ino, fh, reply);
+    }
+
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.shared.state().files.open.remove(&fh.0);
-        reply.ok();
+        let open = self.shared.state().files.open.remove(&fh.0);
+        let (Some(Open::Upload { .. }), Some(node)) = (open, self.node(ino)) else {
+            return reply.ok();
+        };
+        let s = Arc::clone(&self.shared);
+        self.spawn(async move {
+            if let Ok(w) = s.writes() {
+                let _ = w.close(ino.0, &node).await;
+            }
+            reply.ok();
+        });
+    }
+
+    fn create(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        let (dir, name) = match self.place(parent, name) {
+            Ok(p) => p,
+            Err(e) => return reply.error(e),
+        };
+        let w = match self.shared.writes() {
+            Ok(w) => w,
+            Err(e) => return reply.error(e),
+        };
+        let spool = match w.blank() {
+            Ok(f) => f,
+            Err(e) => return reply.error(e),
+        };
+        let e = match self.shared.tree.create(&dir, name) {
+            Ok(e) => e,
+            Err(e) => return reply.error(refused(e)),
+        };
+        let flags = OpenFlags(flags);
+        let open = Open::Upload {
+            write: flags.acc_mode() != OpenAccMode::O_RDONLY,
+            append: flags.0 & O_APPEND != 0,
+        };
+        let (ino, fh) = {
+            let mut st = self.shared.state();
+            let ino = st.inodes.lookup(e.node.clone());
+            st.inodes.set_size(ino, 0);
+            (ino, st.files.insert(open))
+        };
+        w.attach(ino, Some(spool));
+        let a = self.shared.answer(ino, &e.attr, Instant::now());
+        reply.created(
+            &a.entry_ttl,
+            &a.attr,
+            Generation(0),
+            FileHandle(fh),
+            FopenFlags::FOPEN_DIRECT_IO,
+        );
+    }
+
+    /// Changes the size of a file of `upload/`. Times, mode and owner do not change, and
+    /// the call succeeds, as copy tools need.
+    fn setattr(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        let Some(node) = self.node(ino) else {
+            return reply.error(Errno::ENOENT);
+        };
+        if !volatile(&node) {
+            return reply.error(Errno::EROFS);
+        }
+        let size = match (size, self.shared.tree.kind(&node)) {
+            (_, None) => return reply.error(Errno::ENOENT),
+            (Some(_), Some(Kind::Dir)) => return reply.error(Errno::EISDIR),
+            (size, _) => size,
+        };
+        let s = Arc::clone(&self.shared);
+        self.spawn(async move {
+            if let Some(n) = size {
+                let done = match s.writes() {
+                    Ok(w) => w.truncate(ino.0, &node, n).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = done {
+                    return reply.error(e);
+                }
+                s.state().inodes.set_size(ino.0, n);
+            }
+            s.reply_attr(ino, &node, reply).await;
+        });
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {

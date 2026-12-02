@@ -5,8 +5,8 @@ use std::{
 };
 
 use dicomfs_core::{
-    Backend, BackendError, DateRange, Instance, Patient, PatientQuery, Series, Sink, Study,
-    StudyQuery, Uid,
+    Backend, BackendError, DateRange, Instance, InstanceKey, Patient, PatientQuery, Series, Sink,
+    Study, StudyQuery, Uid,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
@@ -35,8 +35,6 @@ pub struct Options {
     pub mounted: SystemTime,
     /// The YAML view, if shown: `study.yaml`, `series.yaml` and one `.yaml` per instance.
     pub yaml: Option<Yaml>,
-    /// Whether `upload/` is shown. Only its entries can change.
-    pub upload: bool,
 }
 
 /// The directory tree over a backend. Its only state is the `upload/` namespace, which
@@ -50,14 +48,19 @@ pub struct Tree {
 
 impl Tree {
     pub fn new(backend: Arc<dyn Backend>, opts: Options) -> Self {
-        let uploads = opts
-            .upload
-            .then(|| Arc::new(Mutex::new(Uploads::new(opts.mounted))));
         Self {
             backend,
             opts,
-            uploads,
+            uploads: None,
         }
+    }
+
+    /// Shows `upload/`, the only directory whose entries can change.
+    #[must_use]
+    pub fn with_uploads(mut self) -> Self {
+        let u = Uploads::new(self.opts.mounted);
+        self.uploads = Some(Arc::new(Mutex::new(u)));
+        self
     }
 
     /// The directory that lists `node`; `None` for the root and for removed entries of
@@ -133,7 +136,66 @@ impl Tree {
             .map(drop)
     }
 
-    /// The `upload/` directory that `dir` is, or [`upload::Error::ReadOnly`] for any other
+    /// Adds the empty file `name` to `dir`. It holds no instance until a store succeeds.
+    pub fn create(&self, dir: &Node, name: &str) -> Result<Entry, upload::Error> {
+        let dir = self.writable(dir)?;
+        let mut u = self.changes()?;
+        let id = u.create(dir, name, SystemTime::now())?;
+        upload_entry(&u, id).ok_or(upload::Error::NotFound)
+    }
+
+    /// The store state of an `upload/` file; `None` for any other node.
+    pub fn upload(&self, node: &Node) -> Option<upload::File> {
+        let id = self.writable(node).ok()?;
+        match &self.uploads()?.get(id)?.kind {
+            upload::Kind::File(f) => Some(f.clone()),
+            upload::Kind::Dir(_) => None,
+        }
+    }
+
+    /// Records a change of the content of an `upload/` file, as [`Uploads::change`] does.
+    /// Returns `false` for a file that is gone.
+    pub fn change(&self, node: &Node) -> bool {
+        let (Ok(id), Ok(mut u)) = (self.writable(node), self.changes()) else {
+            return false;
+        };
+        u.change(id).is_ok()
+    }
+
+    /// Starts a store of an `upload/` file, as [`Uploads::begin`] does; `None` for a file
+    /// that is gone.
+    pub fn begin(&self, node: &Node) -> Option<u64> {
+        let (Ok(id), Ok(mut u)) = (self.writable(node), self.changes()) else {
+            return None;
+        };
+        u.begin(id).ok()
+    }
+
+    /// Records the instance that a store of `generation` created, as [`Uploads::stored`] does.
+    pub fn stored(&self, node: &Node, generation: u64, key: InstanceKey) -> bool {
+        let (Ok(id), Ok(mut u)) = (self.writable(node), self.changes()) else {
+            return false;
+        };
+        u.stored(id, generation, key, SystemTime::now())
+    }
+
+    /// Records a failed store of `generation`, as [`Uploads::failed`] does.
+    pub fn failed(&self, node: &Node, generation: u64) -> bool {
+        let (Ok(id), Ok(mut u)) = (self.writable(node), self.changes()) else {
+            return false;
+        };
+        u.failed(id, generation)
+    }
+
+    /// Removes an `upload/` file wherever it is. Returns whether it was present.
+    pub fn remove(&self, node: &Node) -> bool {
+        let (Ok(id), Ok(mut u)) = (self.writable(node), self.changes()) else {
+            return false;
+        };
+        u.remove(id)
+    }
+
+    /// The `upload/` entry that `dir` is, or [`upload::Error::ReadOnly`] for any other
     /// node. Every change goes through here.
     fn writable(&self, dir: &Node) -> Result<Id, upload::Error> {
         match dir {

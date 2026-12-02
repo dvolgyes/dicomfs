@@ -22,14 +22,14 @@ fuser.workspace = true
 jiff.workspace = true
 nix = { workspace = true, features = ["user"] }
 reqwest.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "macros"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "signal", "sync", "macros"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 dicomfs-testkit = { workspace = true, features = ["orthanc"] }
 nix = { workspace = true, features = ["fs"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

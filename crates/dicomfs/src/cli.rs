@@ -1,15 +1,18 @@
 //! Command-line interface.
 
 use std::{
+    ffi::OsString,
     fs,
     ops::RangeInclusive,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use dicomfs::{DiskOptions, Policy};
+use dicomfs::{DiskOptions, Policy, Uploading};
+use dicomfs_core::Upload;
 use dicomfs_dicomweb::{Config, Token};
 use dicomfs_vfs::yaml::{Bulk, Yaml};
 use jiff::{Span, SpanRelativeTo, tz::TimeZone};
@@ -64,6 +67,8 @@ pub(crate) struct MountArgs {
     /// read-only.
     #[arg(long)]
     pub(crate) upload: bool,
+    #[command(flatten)]
+    pub(crate) uploading: UploadArgs,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
     #[command(flatten)]
@@ -129,6 +134,54 @@ impl CacheArgs {
             memory_max: self.memory_max,
             memory_max_item: self.memory_max_item,
         }
+    }
+}
+
+/// Stores of the files written to `upload/`.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Upload")]
+pub(crate) struct UploadArgs {
+    /// Directory of the content of open files in `upload/`. Only you may access it
+    /// (chmod 700). A tmpfs keeps patient data off the disk [default:
+    /// `$XDG_RUNTIME_DIR/dicomfs`].
+    #[arg(long = "upload-spool", requires = "upload")]
+    spool: Option<PathBuf>,
+    /// Largest file accepted in `upload/`; each open file can use this much of the spool.
+    #[arg(long = "upload-max-bytes", default_value = "1GiB", value_parser = bytes, requires = "upload")]
+    max_bytes: u64,
+    /// Most files stored at a time.
+    #[arg(
+        long = "upload-concurrency",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u16).range(1..),
+        requires = "upload"
+    )]
+    concurrency: u16,
+}
+
+impl UploadArgs {
+    /// The store settings for `to`. `runtime_dir` is the value of `XDG_RUNTIME_DIR`.
+    pub(crate) fn uploading(
+        &self,
+        to: Arc<dyn Upload>,
+        runtime_dir: Option<OsString>,
+    ) -> Result<Uploading, String> {
+        let spool = match (&self.spool, runtime_dir) {
+            (Some(p), _) => p.clone(),
+            (None, Some(d)) if !d.is_empty() => PathBuf::from(d).join("dicomfs"),
+            (None, _) => {
+                return Err(
+                    "XDG_RUNTIME_DIR is not set; give the spool directory with --upload-spool"
+                        .into(),
+                );
+            }
+        };
+        Ok(Uploading {
+            to,
+            spool,
+            max_bytes: self.max_bytes,
+            concurrency: self.concurrency.into(),
+        })
     }
 }
 
@@ -368,6 +421,54 @@ mod tests {
     fn the_mount_is_read_only_unless_upload_is_given() {
         assert!(!mount(&[]).upload);
         assert!(mount(&["--upload"]).upload);
+    }
+
+    #[test]
+    fn upload_flags_need_upload() {
+        for flag in [
+            "--upload-spool=/s",
+            "--upload-max-bytes=1MiB",
+            "--upload-concurrency=2",
+        ] {
+            let alone = Cli::try_parse_from(["dicomfs", "mount", "/mnt", flag]);
+            assert!(alone.is_err(), "{flag} without --upload");
+            let with = Cli::try_parse_from(["dicomfs", "mount", "/mnt", "--upload", flag]);
+            assert!(with.is_ok(), "{flag} with --upload");
+        }
+        let zero = [
+            "dicomfs",
+            "mount",
+            "/mnt",
+            "--upload",
+            "--upload-concurrency=0",
+        ];
+        assert!(Cli::try_parse_from(zero).is_err(), "no store could run");
+    }
+
+    #[test]
+    fn the_spool_is_in_the_runtime_directory_unless_given() {
+        let to: Arc<dyn Upload> = Arc::new(dicomfs_testkit::FakeBackend::new(
+            dicomfs_testkit::Archive::standard(),
+        ));
+        let run = Some(OsString::from("/run/user/7"));
+        let u = mount(&["--upload"]).uploading;
+        let defaults = u.uploading(Arc::clone(&to), run.clone()).expect("spool");
+        assert_eq!(defaults.spool, Path::new("/run/user/7/dicomfs"));
+        assert_eq!(defaults.max_bytes, 1 << 30);
+        assert_eq!(defaults.concurrency, 4);
+        assert!(u.uploading(Arc::clone(&to), None).is_err());
+        assert!(u.uploading(Arc::clone(&to), Some(OsString::new())).is_err());
+
+        let u = mount(&[
+            "--upload",
+            "--upload-spool=/s",
+            "--upload-max-bytes=5",
+            "--upload-concurrency=9",
+        ])
+        .uploading;
+        let given = u.uploading(to, None).expect("spool given");
+        assert_eq!(given.spool, Path::new("/s"));
+        assert_eq!((given.max_bytes, given.concurrency), (5, 9));
     }
 
     #[test]

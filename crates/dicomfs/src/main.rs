@@ -6,7 +6,7 @@ use std::{error::Error, process::ExitCode, sync::Arc, time::SystemTime};
 
 use clap::Parser;
 use dicomfs::Settings;
-use dicomfs_core::{Backend, SystemClock};
+use dicomfs_core::{Backend, SystemClock, Upload};
 use dicomfs_dicomweb::DicomWeb;
 use dicomfs_dimse::Dimse;
 use dicomfs_vfs::Options;
@@ -41,7 +41,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     };
-    let backend = backend(&args)?;
+    let (backend, store) = backend(&args)?;
+    let upload = match (args.upload, store) {
+        (false, _) => None,
+        (true, Some(to)) => Some(
+            args.uploading
+                .uploading(to, std::env::var_os("XDG_RUNTIME_DIR"))?,
+        ),
+        (true, None) => {
+            return Err("this backend cannot store files yet; mount it without --upload".into());
+        }
+    };
     let settings = Settings {
         tree: Options {
             limit: args.listing_limit,
@@ -52,13 +62,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             tz: args.timezone.clone().unwrap_or_else(TimeZone::system),
             mounted: SystemTime::now(),
             yaml: args.yaml.view(),
-            upload: args.upload,
         },
         kernel_ttl: args.kernel_ttl,
         max_idle: args.max_idle_inodes,
         cache: args.cache.policy(),
         disk: args.cache.disk(),
         clock: Arc::new(SystemClock),
+        upload,
     };
     let rt = tokio::runtime::Runtime::new()?;
     let mut mount = dicomfs::mount(backend, &args.mountpoint, settings, rt.handle().clone())?;
@@ -78,7 +88,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn backend(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+/// The backend that reads, and the one that stores uploads if it can.
+type Server = (Arc<dyn Backend>, Option<Arc<dyn Upload>>);
+
+fn backend(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
     let dimse = args.server.dimse();
     if let Some(config) = args.server.dicomweb(std::env::var("DICOMFS_TOKEN").ok())? {
         let b = DicomWeb::new(config)?;
@@ -86,26 +99,27 @@ fn backend(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
             tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");
         }
         tracing::info!(backend = %b.id(), "using DICOMweb");
-        return Ok(Arc::new(b));
+        return Ok((Arc::new(b), None));
     }
     if let Some(config) = dimse {
         let b = Dimse::new(config)?;
         tracing::info!(backend = %b.id(), "using DIMSE");
-        return Ok(Arc::new(b));
+        return Ok((Arc::new(b), None));
     }
     fake(args)
 }
 
 #[cfg(feature = "fake")]
-fn fake(args: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+fn fake(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
     use dicomfs_testkit::{Archive, FakeBackend};
     if args.fake {
-        return Ok(Arc::new(FakeBackend::new(Archive::standard())));
+        let b = Arc::new(FakeBackend::new(Archive::standard()));
+        return Ok((b.clone(), Some(b)));
     }
     Err("no backend selected; give --dicomweb-url, --dimse-host or --fake".into())
 }
 
 #[cfg(not(feature = "fake"))]
-fn fake(_: &MountArgs) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+fn fake(_: &MountArgs) -> Result<Server, Box<dyn Error>> {
     Err("no backend selected; give --dicomweb-url or --dimse-host".into())
 }

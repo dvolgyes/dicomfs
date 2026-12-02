@@ -28,9 +28,9 @@ fn tree(limit: usize, upload: bool) -> (Arc<FakeBackend>, Tree) {
             bulk: Bulk::Summary,
             inline: 0,
         }),
-        upload,
     };
-    (fake.clone(), Tree::new(fake, opts))
+    let t = Tree::new(fake.clone(), opts);
+    (fake, if upload { t.with_uploads() } else { t })
 }
 
 /// Every node outside `upload/`, by a walk of a tree whose listings stop at one entry.

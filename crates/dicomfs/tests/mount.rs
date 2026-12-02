@@ -6,7 +6,8 @@
 #![allow(clippy::missing_panics_doc)]
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -14,8 +15,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs::{DiskOptions, Mount, Policy, Settings};
-use dicomfs_core::{BackendError, InstanceKey};
+use dicomfs::{DiskOptions, Mount, Policy, Settings, Uploading};
+use dicomfs_core::{BackendError, InstanceKey, UploadError};
 use dicomfs_testkit::{Archive, FakeBackend, FakeClock, Op, fixture};
 use dicomfs_vfs::{
     Options, TRUNCATED,
@@ -34,6 +35,8 @@ struct Mounted {
     dir: TempDir,
     yaml: Option<Yaml>,
     upload: bool,
+    spool: TempDir,
+    max_bytes: u64,
 }
 
 /// Mounts with listings that expire at once, so that the backend sees every listing request
@@ -74,6 +77,11 @@ fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<
         dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point"),
         yaml: None,
         upload: false,
+        spool: tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("spool"),
+        max_bytes: 1 << 30,
     };
     m.start(limit, cache, disk);
     Some(m)
@@ -92,13 +100,18 @@ impl Mounted {
                 tz: TimeZone::UTC,
                 mounted: SystemTime::now(),
                 yaml: self.yaml,
-                upload: self.upload,
             },
             kernel_ttl: Duration::from_secs(1),
             max_idle: 1000,
             cache,
             disk,
             clock: self.clock.clone(),
+            upload: self.upload.then(|| Uploading {
+                to: self.backend.clone(),
+                spool: self.spool.path().to_owned(),
+                max_bytes: self.max_bytes,
+                concurrency: 2,
+            }),
         };
         let backend = self.backend.clone();
         let mount = dicomfs::mount(backend, self.dir.path(), settings, self.rt.handle().clone())
@@ -707,4 +720,308 @@ fn every_change_outside_upload_is_refused() {
     assert_eq!(errno(from_studies), Some(cross));
     assert_eq!(names(&m.path("upload")), ["a"]);
     assert_eq!(m.backend.calls(Op::Store), 0);
+}
+
+/// Takes an instance out of the archive and returns its key and file, so that a store of the
+/// file adds an instance.
+fn held_out(m: &Mounted, k: &InstanceKey) -> Vec<u8> {
+    let mut file = Vec::new();
+    m.backend.update(|a| {
+        file = a.content(k).expect("in the archive").to_vec();
+        assert!(a.remove(k));
+    });
+    file
+}
+
+fn second_key() -> InstanceKey {
+    let keys = Archive::standard().keys();
+    keys.get(1).expect("two instances").clone()
+}
+
+/// A file outside the mount with `content`.
+fn source(m: &Mounted, name: &str, content: &[u8]) -> PathBuf {
+    let p = m.spool.path().join(name);
+    fs::write(&p, content).expect("source file");
+    p
+}
+
+/// Waits until `done` holds: a release, which ends a failed entry, follows `close` without
+/// waiting.
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run(cmd: &mut Command) -> bool {
+    cmd.status().expect("the tool runs").success()
+}
+
+/// Writes `content` to a new `p` and returns the error of `close`.
+fn written(p: &Path, content: &[u8]) -> Option<Errno> {
+    let mut f = fs::File::create(p).expect("create");
+    f.write_all(content).expect("write");
+    nix::unistd::close(f).err()
+}
+
+#[test]
+fn copied_files_are_stored_and_read_from_the_server() {
+    let Some(m) = uploading() else { return };
+    let (a, b) = (first_key(), second_key());
+    let (fa, fb) = (held_out(&m, &a), held_out(&m, &b));
+    assert_eq!(errno(fs::metadata(m.file(&a))), Some(Errno::ENOENT));
+
+    let src = source(&m, "a.dcm", &fa);
+    fs::create_dir(m.path("upload/in")).expect("mkdir");
+    assert!(run(Command::new("cp").arg(&src).arg(m.path("upload/in/"))));
+    assert_eq!(m.backend.calls(Op::Store), 1);
+    assert_eq!(names(&m.path("upload/in")), ["a.dcm"]);
+    assert_eq!(mode(&m.path("upload/in/a.dcm")), 0o600);
+    let fetches = m.backend.calls(Op::Fetch);
+    assert_eq!(fs::read(m.path("upload/in/a.dcm")).expect("read"), fa);
+    assert!(m.backend.calls(Op::Fetch) > fetches, "read from the server");
+    assert_eq!(fs::read(m.file(&a)).expect("in studies/"), fa);
+
+    let shell = format!(
+        "cat '{}' > '{}'",
+        source(&m, "b.dcm", &fb).display(),
+        m.path("upload/b.dcm").display()
+    );
+    assert!(run(Command::new("sh").arg("-c").arg(shell)));
+    assert_eq!(
+        m.backend.calls(Op::Store),
+        2,
+        "the empty flush stores nothing"
+    );
+    assert_eq!(fs::read(m.path("upload/b.dcm")).expect("read"), fb);
+    assert_eq!(fs::read(m.file(&b)).expect("in studies/"), fb);
+}
+
+#[test]
+fn copy_tools_store_once_each() {
+    let Some(m) = uploading() else { return };
+    let (a, b) = (first_key(), second_key());
+    let (fa, fb) = (held_out(&m, &a), held_out(&m, &b));
+    let src = source(&m, "a.dcm", &fa);
+
+    assert!(run(Command::new("rsync")
+        .arg("-t")
+        .arg(&src)
+        .arg(m.path("upload/"))));
+    assert_eq!(
+        names(&m.path("upload")),
+        ["a.dcm"],
+        "the temporary name is gone"
+    );
+    assert_eq!(m.backend.calls(Op::Store), 1);
+
+    let dd = Command::new("dd")
+        .arg(format!("if={}", source(&m, "b.dcm", &fb).display()))
+        .arg(format!("of={}", m.path("upload/b.dcm").display()))
+        .arg("bs=1000")
+        .arg("status=none")
+        .status()
+        .expect("dd runs");
+    assert!(dd.success());
+    assert_eq!(m.backend.calls(Op::Store), 2);
+    assert_eq!(fs::read(m.path("upload/b.dcm")).expect("read"), fb);
+
+    let p = m.path("upload/b.dcm");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).expect("chmod is accepted");
+    fs::File::options()
+        .write(true)
+        .open(&p)
+        .expect("open")
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .expect("utimens is accepted");
+    assert_eq!(m.backend.calls(Op::Store), 2, "attributes store nothing");
+    assert_eq!(mode(&p), 0o600);
+}
+
+#[test]
+fn a_failed_store_leaves_no_entry() {
+    let Some(m) = uploading() else { return };
+    let text = source(&m, "t.txt", b"not DICOM\n");
+    assert!(!run(Command::new("cp").arg(&text).arg(m.path("upload/"))));
+    assert_eq!(
+        written(&m.path("upload/w.dcm"), b"not DICOM\n"),
+        Some(Errno::EINVAL)
+    );
+    eventually("invalid files leave", || {
+        names(&m.path("upload")).is_empty()
+    });
+    assert_eq!(
+        m.backend.calls(Op::Store),
+        0,
+        "invalid files are never sent"
+    );
+
+    let k = first_key();
+    let f = held_out(&m, &k);
+    m.backend.set_refusal(Some(|| UploadError::Exists));
+    assert_eq!(written(&m.path("upload/x.dcm"), &f), Some(Errno::EEXIST));
+    eventually("refused files leave", || {
+        names(&m.path("upload")).is_empty()
+    });
+    m.backend
+        .set_refusal(Some(|| UploadError::Refused("no".into())));
+    assert!(!run(Command::new("cp")
+        .arg(source(&m, "x.dcm", &f))
+        .arg(m.path("upload/"))));
+    eventually("refused copies leave", || {
+        names(&m.path("upload")).is_empty()
+    });
+    assert_eq!(errno(fs::metadata(m.file(&k))), Some(Errno::ENOENT));
+
+    m.backend.set_refusal(None);
+    drop(fs::File::create(m.path("upload/empty.dcm")).expect("touch"));
+    eventually("empty files leave", || names(&m.path("upload")).is_empty());
+    assert_eq!(written(&m.path("upload/x.dcm"), &f), None);
+    assert_eq!(names(&m.path("upload")), ["x.dcm"]);
+}
+
+#[test]
+fn files_over_the_limit_are_refused() {
+    let Some(mut m) = uploading() else { return };
+    m.max_bytes = 100;
+    m.start(100, Policy::default(), None);
+    let mut f = fs::File::create(m.path("upload/big.dcm")).expect("create");
+    let e = f.write_all(&[0; 101]).expect_err("over the limit");
+    assert_eq!(e.raw_os_error(), Some(Errno::EFBIG as i32));
+    drop(f);
+    eventually("the empty file leaves", || {
+        names(&m.path("upload")).is_empty()
+    });
+    let shrink = fs::File::create(m.path("upload/t.dcm")).expect("create");
+    assert_eq!(errno(shrink.set_len(101)), Some(Errno::EFBIG));
+}
+
+#[test]
+fn a_new_copy_onto_a_stored_path_replaces_it() {
+    let Some(m) = uploading() else { return };
+    let (a, b) = (first_key(), second_key());
+    let (fa, fb) = (held_out(&m, &a), held_out(&m, &b));
+    let p = m.path("upload/x.dcm");
+    assert_eq!(written(&p, &fa), None);
+    let fetches = m.backend.calls(Op::Fetch);
+    assert!(run(Command::new("cp").arg(source(&m, "b", &fb)).arg(&p)));
+    assert_eq!(
+        m.backend.calls(Op::Fetch),
+        fetches,
+        "cp onto a stored path fetches nothing"
+    );
+    assert_eq!(fs::read(&p).expect("read"), fb);
+    assert_eq!(fs::read(m.file(&a)).expect("the server keeps both"), fa);
+
+    m.backend.set_refusal(Some(|| UploadError::Exists));
+    assert_eq!(written(&p, &fa), Some(Errno::EEXIST));
+    eventually("the failed path leaves", || {
+        names(&m.path("upload")).is_empty()
+    });
+    assert_eq!(fs::read(m.file(&b)).expect("the server keeps it"), fb);
+}
+
+#[test]
+fn an_edit_of_a_stored_file_starts_from_the_server_copy() {
+    let Some(m) = uploading() else { return };
+    let k = first_key();
+    let f = held_out(&m, &k);
+    let p = m.path("upload/x.dcm");
+    assert_eq!(written(&p, &f), None);
+
+    let mut rw = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&p)
+        .expect("open");
+    let mut head = [0; 132];
+    rw.read_exact(&mut head).expect("read");
+    assert_eq!(head[..], f[..132]);
+    rw.seek(SeekFrom::Start(0)).expect("seek");
+    rw.write_all(&head).expect("write");
+    assert_eq!(nix::unistd::close(rw), Ok(()));
+    assert_eq!(
+        m.backend.calls(Op::Store),
+        2,
+        "a changed file is stored again"
+    );
+    assert_eq!(fs::read(&p).expect("read"), f);
+
+    let mut add = fs::File::options().append(true).open(&p).expect("open");
+    add.write_all(b"x").expect("append");
+    assert_eq!(
+        nix::unistd::close(add),
+        Err(Errno::EINVAL),
+        "trailing bytes"
+    );
+    eventually("the broken file leaves", || {
+        names(&m.path("upload")).is_empty()
+    });
+}
+
+#[test]
+fn an_entry_removed_during_its_store_stays_removed() {
+    let Some(m) = uploading() else { return };
+    let k = first_key();
+    let f = held_out(&m, &k);
+    m.backend.set_latency(Op::Store, Duration::from_millis(500));
+    let p = m.path("upload/x.dcm");
+    let writer = {
+        let (p, f) = (p.clone(), f.clone());
+        thread::spawn(move || written(&p, &f))
+    };
+    eventually("the store starts", || m.backend.calls(Op::Store) == 1);
+    fs::remove_file(&p).expect("rm during the store");
+    assert_eq!(writer.join().expect("writer"), None, "the server stored it");
+    assert_eq!(names(&m.path("upload")), Vec::<String>::new());
+    assert_eq!(fs::read(m.file(&k)).expect("in studies/"), f);
+}
+
+#[test]
+fn a_redirect_onto_a_stored_path_stores_at_the_last_close() {
+    let Some(m) = uploading() else { return };
+    let k = first_key();
+    let f = held_out(&m, &k);
+    let p = m.path("upload/x.dcm");
+    assert_eq!(written(&p, &f), None);
+
+    let mut out = fs::File::create(&p).expect("open with O_TRUNC, as > does");
+    let dup = out.try_clone().expect("dup");
+    assert_eq!(nix::unistd::close(dup), Err(Errno::EINVAL), "empty so far");
+    out.write_all(&f).expect("write");
+    assert_eq!(nix::unistd::close(out), Ok(()));
+    assert_eq!(m.backend.calls(Op::Store), 2);
+    assert_eq!(names(&m.path("upload")), ["x.dcm"]);
+    assert_eq!(fs::read(&p).expect("read"), f);
+}
+
+#[test]
+fn emptying_a_stored_file_fails_and_removes_it() {
+    let Some(m) = uploading() else { return };
+    let key = first_key();
+    let file = held_out(&m, &key);
+    let dir = m.path("upload");
+    for name in ["trunc.dcm", "tool.dcm", "path.dcm"] {
+        assert_eq!(written(&dir.join(name), &file), None);
+    }
+
+    let trunc = fs::File::create(dir.join("trunc.dcm")).expect("open with O_TRUNC");
+    assert_eq!(nix::unistd::close(trunc), Err(Errno::EINVAL));
+    let tool = fs::File::options()
+        .write(true)
+        .open(dir.join("tool.dcm"))
+        .expect("open as truncate(1) does");
+    tool.set_len(0).expect("ftruncate");
+    assert_eq!(nix::unistd::close(tool), Err(Errno::EINVAL));
+    let path = nix::unistd::truncate(&dir.join("path.dcm"), 0);
+    assert_eq!(
+        path,
+        Err(Errno::EINVAL),
+        "a change without a handle stores at once"
+    );
+    eventually("emptied files leave", || names(&dir).is_empty());
+    assert_eq!(m.backend.calls(Op::Store), 3, "empty files are never sent");
+    assert_eq!(fs::read(m.file(&key)).expect("the server keeps it"), file);
 }

@@ -14,7 +14,10 @@ use dicomfs_vfs::{Options, Tree};
 use fuser::{Config, MountOption, Session, SessionUnmounter};
 use tokio::{runtime::Handle, sync::oneshot};
 
-use crate::fs::{Fs, Setup};
+use crate::{
+    fs::{Fs, Setup},
+    writes::{Uploading, Writes},
+};
 
 /// Settings of one mount.
 #[derive(Debug, Clone)]
@@ -29,6 +32,9 @@ pub struct Settings {
     pub disk: Option<DiskOptions>,
     /// Clock of the cache validity periods.
     pub clock: Arc<dyn Clock>,
+    /// Shows `upload/`, whose files are stored as given here. Without it the mount is
+    /// read-only.
+    pub upload: Option<Uploading>,
 }
 
 /// A mounted filesystem. Dropping it unmounts.
@@ -45,13 +51,32 @@ pub struct Mount {
 ///
 /// Fails when the kernel does not support parallel directory operations, because without them
 /// one slow lookup blocks every other lookup in its directory, and when the disk cache
-/// directory is not private to the user.
+/// directory or the upload spool directory is not private to the user.
 pub fn mount(
     backend: Arc<dyn Backend>,
     at: &Path,
     settings: Settings,
     rt: Handle,
 ) -> io::Result<Mount> {
+    let disk = match &settings.disk {
+        Some(o) => Some(Disk::open(o, backend.id())?),
+        None => None,
+    };
+    let mut cached = CachedBackend::new(backend, settings.cache, settings.clock);
+    if let Some(d) = disk {
+        cached = cached.with_disk(d);
+    }
+    let cached = Arc::new(cached);
+    let mounted = settings.tree.mounted;
+    let mut tree = Tree::new(Arc::clone(&cached) as Arc<dyn Backend>, settings.tree);
+    let upload = settings.upload.is_some();
+    let writes = match settings.upload {
+        Some(u) => {
+            tree = tree.with_uploads();
+            Some(Writes::new(u, tree.clone(), cached)?)
+        }
+        None => None,
+    };
     let notifier = Arc::new(OnceLock::new());
     let setup = Setup {
         rt,
@@ -62,19 +87,10 @@ pub fn mount(
         ),
         kernel_ttl: settings.kernel_ttl,
         max_idle: settings.max_idle,
-        mounted: settings.tree.mounted,
+        mounted,
+        writes,
     };
-    let disk = match &settings.disk {
-        Some(o) => Some(Disk::open(o, backend.id())?),
-        None => None,
-    };
-    let mut cached = CachedBackend::new(backend, settings.cache, settings.clock);
-    if let Some(d) = disk {
-        cached = cached.with_disk(d);
-    }
-    let cached = Arc::new(cached);
-    let upload = settings.tree.upload;
-    let fs = Fs::new(Tree::new(cached, settings.tree), setup);
+    let fs = Fs::new(tree, setup);
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("dicomfs".into()),
