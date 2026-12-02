@@ -52,7 +52,7 @@ scripts/build-static.sh
 - All Rust and C dependencies, including the TLS library (aws-lc) and the C library, are in the binary.
   The script fails if the binary needs a shared library.
 - The static binary uses the mimalloc allocator, because the musl allocator made uploads about a third slower than the glibc build.
-  With mimalloc, uploads are as fast as with glibc, and downloads are about 5 % slower.
+  With mimalloc, uploads are about as fast as with glibc, and downloads are 0 % to 15 % slower, depending on the backend and the benchmark run.
   The daemon uses more memory: about 600 MiB against 340 MiB for one `cp -r` of 500 files.
 - The binary runs on Linux of the same architecture, without Rust or other libraries.
   It still needs the program `fusermount3` (package `fuse3` on most distributions), because a user without root privileges mounts a FUSE filesystem through it.
