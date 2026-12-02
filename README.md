@@ -314,7 +314,8 @@ cargo nextest run --workspace --all-features
   One set of files must fit in the memory cache (512 MiB, about 800 files), else the second `cp -r` also downloads files from the server.
   Orthanc keeps all uploaded files in RAM, about 6.2 GiB with the defaults, so that its disk writes do not disturb the measurement.
 - The mount tests need `/dev/fuse`.
-- CI (`.github/workflows/ci.yml`) runs the pre-commit hooks, clippy and the tests with all features, the profile `it`, and the static build for x86_64 and aarch64.
+- CI (`.github/workflows/ci.yml`) runs all pre-commit hooks (below), which include clippy and the tests with all features, the profile `it`, and the static build for x86_64 and aarch64.
+  The test jobs fail if `/dev/fuse` is missing, so that the mount tests cannot skip.
 
 ### Pre-commit hooks
 

@@ -19,7 +19,7 @@ env:
 
 jobs:
   check:
-    name: Checks and tests
+    name: Pre-commit hooks, clippy and tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -29,16 +29,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a  # v2.90.12
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,typos@1.53.0
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-shear@1.14.1
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Install fusermount3
         run: sudo apt-get update && sudo apt-get install -y fuse3
-      - name: Pre-commit hooks
+      - name: Require /dev/fuse, so that the mount tests do not skip
+        run: test -c /dev/fuse
+      - name: Pre-commit hooks, with clippy and the tests
         run: uvx pre-commit@4.7.0 run --all-files --show-diff-on-failure
-      - name: Clippy with all features
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Tests with all features
-        run: cargo nextest run --workspace --all-features --locked
 
   orthanc:
     name: Tests against Orthanc
@@ -55,6 +57,8 @@ jobs:
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
       - name: Install fusermount3
         run: sudo apt-get update && sudo apt-get install -y fuse3
+      - name: Require /dev/fuse, so that the mount tests do not skip
+        run: test -c /dev/fuse
       - name: Tests against Orthanc in docker
         run: cargo nextest run --workspace --all-features --locked --profile it -E 'test(/^it_/)'
 
