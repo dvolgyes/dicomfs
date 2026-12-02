@@ -13,7 +13,7 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dicomfs::{DiskOptions, Policy, Uploading};
 use dicomfs_core::Upload;
-use dicomfs_dicomweb::{Config, Token};
+use dicomfs_dicomweb::{Auth, Config};
 use dicomfs_vfs::yaml::{Bulk, Yaml};
 use jiff::{Span, SpanRelativeTo, tz::TimeZone};
 use reqwest::Url;
@@ -275,9 +275,18 @@ pub(crate) struct ServerArgs {
     #[arg(long, default_value = "DICOMFS")]
     calling_ae: String,
     /// File that holds the bearer token. Only its owner may read it (mode 0600 or stricter).
-    /// Without this flag, the token comes from the environment variable `DICOMFS_TOKEN`.
+    /// Without this flag and without `--username`, the token comes from the environment
+    /// variable `DICOMFS_TOKEN`.
     #[arg(long)]
     token_file: Option<PathBuf>,
+    /// User name for HTTP Basic authentication. The password comes from `--password-file`,
+    /// else from the environment variable `DICOMFS_PASSWORD`.
+    #[arg(long, conflicts_with = "token_file")]
+    username: Option<String>,
+    /// File that holds the password of `--username`, without other text; one line end at
+    /// its end is ignored. Only its owner may read it (mode 0600 or stricter).
+    #[arg(long, requires = "username", conflicts_with = "token_file")]
+    password_file: Option<PathBuf>,
     /// PEM file of certificate authorities to trust in addition to the system roots. Only
     /// you or root may write to it.
     #[arg(long)]
@@ -290,33 +299,49 @@ pub(crate) struct ServerArgs {
     /// Most bytes of one search response (DIMSE: of all matches of one C-FIND).
     #[arg(long, default_value = "64MiB", value_parser = bytes)]
     max_listing_bytes: u64,
-    /// Allows plain http to hosts other than loopback. Patient data and the token then
+    /// Allows plain http to hosts other than loopback. Patient data and the credentials then
     /// cross the network unencrypted.
     #[arg(long)]
     allow_insecure_http: bool,
 }
 
 impl ServerArgs {
-    /// The DICOMweb settings, or `None` without a URL. `env_token` is the value of
-    /// `DICOMFS_TOKEN`.
-    pub(crate) fn dicomweb(&self, env_token: Option<String>) -> Result<Option<Config>, String> {
+    /// The DICOMweb settings, or `None` without a URL.
+    pub(crate) fn dicomweb(&self, env: &Env) -> Result<Option<Config>, String> {
         let Some(url) = self.dicomweb_url.clone() else {
             return Ok(None);
         };
-        let token = match &self.token_file {
-            Some(p) => Some(token_file(p)?),
-            None => env_token.filter(|t| !t.trim().is_empty()),
-        };
         Ok(Some(Config {
             url,
-            token: token
-                .map(|t| Token::new(&t).map_err(|e| e.to_string()))
-                .transpose()?,
+            auth: self.auth(env)?,
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
             allow_insecure_http: self.allow_insecure_http,
             ca: self.ca_file.as_deref().map(ca_file).transpose()?,
         }))
+    }
+
+    /// The credentials of the flags, else of the environment.
+    fn auth(&self, env: &Env) -> Result<Option<Auth>, String> {
+        if let Some(user) = &self.username {
+            let password = match &self.password_file {
+                Some(p) => private_file(p, "password file")?,
+                None => env.password.clone().ok_or(
+                    "--username needs a password, in --password-file or in DICOMFS_PASSWORD",
+                )?,
+            };
+            return Auth::basic(user, line(&password))
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        let token = match &self.token_file {
+            Some(p) => Some(private_file(p, "token file")?),
+            None => env.token.clone().filter(|t| !t.trim().is_empty()),
+        };
+        token
+            .map(|t| Auth::bearer(&t))
+            .transpose()
+            .map_err(|e| e.to_string())
     }
 
     /// The DIMSE settings, or `None` without a host.
@@ -333,13 +358,37 @@ impl ServerArgs {
     }
 }
 
-/// Reads a token file that only its owner can read.
-fn token_file(p: &Path) -> Result<String, String> {
-    let err = |e: std::io::Error| format!("cannot read the token file {}: {e}", p.display());
+/// Secrets from the environment of dicomfs.
+#[derive(Default)]
+pub(crate) struct Env {
+    /// `DICOMFS_TOKEN`
+    pub(crate) token: Option<String>,
+    /// `DICOMFS_PASSWORD`
+    pub(crate) password: Option<String>,
+}
+
+impl Env {
+    pub(crate) fn read() -> Self {
+        Self {
+            token: std::env::var("DICOMFS_TOKEN").ok(),
+            password: std::env::var("DICOMFS_PASSWORD").ok(),
+        }
+    }
+}
+
+/// `s` without one line end at its end.
+fn line(s: &str) -> &str {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_suffix('\r').unwrap_or(s)
+}
+
+/// Reads a file of secrets, such as a `token file`, that only its owner can read.
+fn private_file(p: &Path, what: &str) -> Result<String, String> {
+    let err = |e: std::io::Error| format!("cannot read the {what} {}: {e}", p.display());
     let m = fs::metadata(p).map_err(err)?;
     if !m.is_file() || m.mode() & 0o077 != 0 || m.uid() != nix::unistd::getuid().as_raw() {
         return Err(format!(
-            "the token file {} must be a regular file of yours that only you can read \
+            "the {what} {} must be a regular file of yours that only you can read \
              (chmod 600)",
             p.display()
         ));
@@ -644,56 +693,123 @@ mod tests {
         f
     }
 
+    fn env(token: Option<&str>, password: Option<&str>) -> Env {
+        Env {
+            token: token.map(Into::into),
+            password: password.map(Into::into),
+        }
+    }
+
+    fn auth(args: &[&str], env: &Env) -> Result<Option<Auth>, String> {
+        let mut all = vec!["--dicomweb-url=https://pacs.test/web"];
+        all.extend_from_slice(args);
+        Ok(server(&all).dicomweb(env)?.expect("configured").auth)
+    }
+
+    fn bearer(token: &str) -> Auth {
+        Auth::bearer(token).expect("valid")
+    }
+
+    fn basic(user: &str, password: &str) -> Auth {
+        Auth::basic(user, password).expect("valid")
+    }
+
     #[test]
     fn the_token_comes_from_a_private_file_or_the_environment() {
-        let url = "--dicomweb-url=https://pacs.test/web";
-        assert!(
-            server(&[])
-                .dicomweb(Some("x".into()))
-                .expect("valid")
-                .is_none()
-        );
-
-        let env = server(&[url])
-            .dicomweb(Some("s3cret".into()))
-            .expect("valid");
-        assert!(env.expect("configured").token.is_some());
-        let none = server(&[url]).dicomweb(Some(" ".into())).expect("valid");
-        assert!(none.expect("configured").token.is_none());
+        let both = env(Some("x"), Some("y"));
+        assert!(server(&[]).dicomweb(&both).expect("valid").is_none());
+        assert_eq!(auth(&[], &both), Ok(Some(bearer("x"))));
+        assert_eq!(auth(&[], &env(Some(" "), None)), Ok(None));
+        assert_eq!(auth(&[], &Env::default()), Ok(None));
 
         let private = secret(0o600);
         let flag = format!("--token-file={}", private.path().display());
-        let c = server(&[url, &flag]).dicomweb(None).expect("valid");
-        assert!(c.expect("configured").token.is_some());
+        assert_eq!(auth(&[&flag], &both), Ok(Some(bearer("s3cret"))));
 
         let shared = secret(0o640);
         let flag = format!("--token-file={}", shared.path().display());
-        let e = server(&[url, &flag])
-            .dicomweb(Some("x".into()))
-            .expect_err("readable");
-        assert!(e.contains("chmod 600"), "{e}");
+        let e = auth(&[&flag], &both).expect_err("readable");
+        assert!(e.contains("token file") && e.contains("chmod 600"), "{e}");
         assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn the_password_comes_from_a_private_file_or_the_environment() {
+        let both = env(Some("x"), Some("y"));
+        assert_eq!(auth(&["--username=u"], &both), Ok(Some(basic("u", "y"))));
+
+        let private = secret(0o600);
+        let flag = format!("--password-file={}", private.path().display());
+        assert_eq!(
+            auth(&["--username=u", &flag], &both),
+            Ok(Some(basic("u", "s3cret"))),
+            "the file has priority, and its line end is not part of the password"
+        );
+
+        let e = auth(&["--username=u"], &env(Some("x"), None)).expect_err("no password");
+        assert!(e.contains("DICOMFS_PASSWORD"), "{e}");
+        let e = auth(&["--username=a:b"], &both).expect_err("colon");
+        assert!(e.contains("colon"), "{e}");
+
+        let shared = secret(0o604);
+        let flag = format!("--password-file={}", shared.path().display());
+        let e = auth(&["--username=u", &flag], &both).expect_err("readable");
+        assert!(
+            e.contains("password file") && e.contains("chmod 600"),
+            "{e}"
+        );
+        assert!(!e.contains("s3cret"), "{e}");
+    }
+
+    #[test]
+    fn credential_flags_exclude_each_other() {
+        for args in [
+            &["--username=u", "--token-file=/t"][..],
+            &["--password-file=/p"],
+            &["--token-file=/t", "--password-file=/p"],
+        ] {
+            let mut all = vec!["dicomfs", "mount", "/m"];
+            all.extend_from_slice(args);
+            assert!(Cli::try_parse_from(all).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn line_ends_are_removed_once() {
+        for (s, want) in [
+            ("p", "p"),
+            ("p\n", "p"),
+            ("p\r\n", "p"),
+            ("p\n\n", "p\n"),
+            (" p ", " p "),
+        ] {
+            assert_eq!(line(s), want, "{s:?}");
+        }
     }
 
     #[test]
     fn the_ca_file_is_read_unless_others_can_write_it() {
         let url = "--dicomweb-url=https://pacs.test/web";
-        let c = server(&[url]).dicomweb(None).expect("valid");
+        let c = server(&[url]).dicomweb(&Env::default()).expect("valid");
         assert_eq!(c.expect("configured").ca, None);
 
         let readable = secret(0o644);
         let flag = format!("--ca-file={}", readable.path().display());
-        let c = server(&[url, &flag]).dicomweb(None).expect("valid");
+        let c = server(&[url, &flag])
+            .dicomweb(&Env::default())
+            .expect("valid");
         assert_eq!(c.expect("configured").ca.as_deref(), Some(&b"s3cret\n"[..]));
 
         for mode in [0o664, 0o646] {
             let writable = secret(mode);
             let flag = format!("--ca-file={}", writable.path().display());
-            let e = server(&[url, &flag]).dicomweb(None).expect_err("writable");
+            let e = server(&[url, &flag])
+                .dicomweb(&Env::default())
+                .expect_err("writable");
             assert!(e.contains("go-w"), "{mode:o}: {e}");
         }
         let e = server(&[url, "--ca-file=/nonexistent/ca.pem"])
-            .dicomweb(None)
+            .dicomweb(&Env::default())
             .expect_err("missing");
         assert!(e.contains("cannot read the CA file"), "{e}");
     }
@@ -706,13 +822,13 @@ mod tests {
             "--max-listing-bytes=1MiB",
             "--allow-insecure-http",
         ])
-        .dicomweb(None)
+        .dicomweb(&Env::default())
         .expect("valid")
         .expect("configured");
         assert_eq!(c.timeout, Duration::from_secs(5));
         assert_eq!(c.max_listing_bytes, 1 << 20);
         assert!(c.allow_insecure_http);
-        assert!(c.token.is_none());
+        assert!(c.auth.is_none());
     }
 
     #[test]

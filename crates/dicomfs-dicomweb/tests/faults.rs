@@ -6,7 +6,7 @@ use std::time::Duration;
 use dicomfs_core::{
     Backend, BackendError, Field, InstanceKey, PatientKey, PatientQuery, StudyQuery, Uid,
 };
-use dicomfs_dicomweb::{Config, DicomWeb, Token};
+use dicomfs_dicomweb::{Auth, Config, DicomWeb};
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
@@ -15,16 +15,19 @@ use wiremock::{
 
 const MULTIPART: &str = r#"multipart/related; type="application/dicom"; boundary=XyZ"#;
 
-fn backend(server: &MockServer) -> DicomWeb {
-    DicomWeb::new(Config {
+fn config(server: &MockServer) -> Config {
+    Config {
         url: format!("{}/dicom-web", server.uri()).parse().expect("URL"),
-        token: Some(Token::new("t0ken").expect("token")),
+        auth: Some(Auth::bearer("t0ken").expect("token")),
         timeout: Duration::from_millis(500),
         max_listing_bytes: 64 * 1024,
         allow_insecure_http: false,
         ca: None,
-    })
-    .expect("loopback http is allowed")
+    }
+}
+
+fn backend(server: &MockServer) -> DicomWeb {
+    DicomWeb::new(config(server)).expect("loopback http is allowed")
 }
 
 fn uid(s: &str) -> Uid {
@@ -107,6 +110,38 @@ async fn retrieve_returns_the_part_body_and_sends_the_token() {
         .to_str()
         .expect("text");
     assert!(accept.contains("transfer-syntax=*"), "{accept}");
+}
+
+#[tokio::test]
+async fn searches_send_basic_credentials() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/dicom-web/studies"))
+        .and(header("authorization", "Basic dTpwIHc="))
+        .respond_with(search(&[study(1, "P1", "20240101")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let b = DicomWeb::new(Config {
+        auth: Some(Auth::basic("u", "p w").expect("valid")),
+        ..config(&server)
+    })
+    .expect("valid");
+    let found = b.studies(&StudyQuery::all(10)).await.expect("authorized");
+    assert_eq!(found.items.len(), 1);
+    let wrong = DicomWeb::new(Config {
+        auth: Some(Auth::basic("u", "x").expect("valid")),
+        ..config(&server)
+    })
+    .expect("valid");
+    let e = wrong
+        .studies(&StudyQuery::all(10))
+        .await
+        .expect_err("refused");
+    assert!(matches!(e, BackendError::Unauthorized), "{e:?}");
 }
 
 #[tokio::test]
@@ -383,7 +418,7 @@ async fn transport_errors_leave_out_the_query() {
         url: format!("http://127.0.0.1:{port}/dicom-web")
             .parse()
             .expect("URL"),
-        token: None,
+        auth: None,
         timeout: Duration::from_millis(500),
         max_listing_bytes: 1024,
         allow_insecure_http: false,

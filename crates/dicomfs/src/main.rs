@@ -14,7 +14,7 @@ use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{CacheCommand, Cli, Command, MountArgs};
+use crate::cli::{CacheCommand, Cli, Command, Env, MountArgs};
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -104,7 +104,7 @@ type Server = (Arc<dyn Backend>, Arc<dyn Upload>);
 
 fn backend(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
     let dimse = args.server.dimse();
-    if let Some(config) = args.server.dicomweb(std::env::var("DICOMFS_TOKEN").ok())? {
+    if let Some(config) = args.server.dicomweb(&Env::read())? {
         let b = Arc::new(DicomWeb::new(config)?);
         if dimse.is_some() {
             tracing::warn!("the DIMSE settings are unused: DICOMweb has priority");

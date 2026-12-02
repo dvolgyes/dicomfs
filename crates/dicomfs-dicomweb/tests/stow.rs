@@ -3,7 +3,7 @@
 use std::{io::Cursor, time::Duration};
 
 use dicomfs_core::{Item, Receipt, Upload, UploadError, validate};
-use dicomfs_dicomweb::{Config, DicomWeb, Token};
+use dicomfs_dicomweb::{Auth, Config, DicomWeb};
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, net::TcpListener};
 use wiremock::{
@@ -14,7 +14,7 @@ use wiremock::{
 fn backend(url: &str) -> DicomWeb {
     DicomWeb::new(Config {
         url: format!("{url}/dicom-web").parse().expect("URL"),
-        token: Some(Token::new("t0ken").expect("token")),
+        auth: Some(Auth::bearer("t0ken").expect("token")),
         timeout: Duration::from_millis(500),
         max_listing_bytes: 64 * 1024,
         allow_insecure_http: false,

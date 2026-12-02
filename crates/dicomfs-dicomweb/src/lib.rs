@@ -2,14 +2,15 @@
 //!
 //! Searches send an explicit `includefield` list, because servers leave out some attributes
 //! of `includefield=all`. They page with `limit` and `offset`. The client follows no
-//! redirect and no URL that the server supplies, so the token reaches only the configured
+//! redirect and no URL that the server supplies, so the credentials reach only the configured
 //! service. Errors and logs carry no URL, because query parameters can hold patient data.
 
+mod auth;
 mod multipart;
 mod qido;
 mod stow;
 
-use std::{fmt, net::IpAddr, time::Duration};
+use std::{net::IpAddr, time::Duration};
 
 use async_trait::async_trait;
 use dicom_dictionary_std::tags;
@@ -19,13 +20,10 @@ use dicomfs_core::{
     Series, Sink, Study, StudyQuery, Uid, attributes,
 };
 use futures_util::StreamExt;
-use reqwest::{
-    Certificate, Client, RequestBuilder, Response, StatusCode, Url,
-    header::{self, HeaderValue},
-    redirect,
-};
+use reqwest::{Certificate, Client, RequestBuilder, Response, StatusCode, Url, header, redirect};
 use tokio::io::AsyncWriteExt;
 
+pub use crate::auth::Auth;
 use crate::multipart::{Event, MultipartError, Parser};
 
 /// Records requested per search request.
@@ -40,7 +38,7 @@ const RETRIEVE: &str = r#"multipart/related; type="application/dicom"; transfer-
 pub struct Config {
     /// Service root, such as `https://pacs.example/dicom-web`.
     pub url: Url,
-    pub token: Option<Token>,
+    pub auth: Option<Auth>,
     /// Limit of one search request, and of each wait for data during a retrieve.
     pub timeout: Duration,
     /// Most bytes of one search response.
@@ -51,30 +49,11 @@ pub struct Config {
     pub allow_insecure_http: bool,
 }
 
-/// A bearer token. `Debug` hides the value.
-#[derive(Clone)]
-pub struct Token(HeaderValue);
-
-impl Token {
-    pub fn new(token: &str) -> Result<Self, ConfigError> {
-        let mut v = HeaderValue::try_from(format!("Bearer {}", token.trim()))
-            .map_err(|_| ConfigError::Token)?;
-        v.set_sensitive(true);
-        Ok(Self(v))
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(<hidden>)")
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("the DICOMweb URL must use http or https")]
     Scheme,
-    #[error("the DICOMweb URL must not contain credentials; give a token instead")]
+    #[error("the DICOMweb URL must not contain credentials; give them separately")]
     Credentials,
     #[error(
         "plain http to a host other than loopback exposes patient data and credentials; \
@@ -83,6 +62,10 @@ pub enum ConfigError {
     InsecureHttp,
     #[error("the token is not a valid HTTP header value")]
     Token,
+    #[error("the user name must not be empty, and must not contain a colon or control characters")]
+    User,
+    #[error("the password must not contain control characters")]
+    Password,
     #[error("the CA file holds no valid PEM certificate")]
     Ca,
     #[error("cannot set up the HTTP client: {0}")]
@@ -94,7 +77,7 @@ pub enum ConfigError {
 pub struct DicomWeb {
     id: BackendId,
     base: Url,
-    token: Option<Token>,
+    auth: Option<Auth>,
     timeout: Duration,
     max_listing_bytes: u64,
     client: Client,
@@ -141,7 +124,7 @@ impl DicomWeb {
         Ok(Self {
             id: BackendId::new("dicomweb", base.as_str()),
             base,
-            token: config.token,
+            auth: config.auth,
             timeout: config.timeout,
             max_listing_bytes: config.max_listing_bytes,
             client,
@@ -162,8 +145,8 @@ impl DicomWeb {
     }
 
     fn authorized(&self, r: RequestBuilder) -> RequestBuilder {
-        match &self.token {
-            Some(t) => r.header(header::AUTHORIZATION, t.0.clone()),
+        match &self.auth {
+            Some(a) => r.header(header::AUTHORIZATION, a.header()),
             None => r,
         }
     }
@@ -423,7 +406,7 @@ mod tests {
     fn config(url: &str) -> Config {
         Config {
             url: Url::parse(url).expect("URL"),
-            token: None,
+            auth: None,
             timeout: Duration::from_secs(5),
             max_listing_bytes: 1 << 20,
             allow_insecure_http: false,
@@ -472,12 +455,10 @@ mod tests {
     }
 
     #[test]
-    fn tokens_are_hidden() {
-        let t = Token::new("s3cret\n").expect("valid");
-        assert!(!format!("{t:?}").contains("s3cret"));
-        assert!(Token::new("a\u{7f}b").is_err());
+    fn credentials_are_hidden() {
+        let a = Auth::bearer("s3cret").expect("valid");
         let c = Config {
-            token: Some(t),
+            auth: Some(a),
             ..config("https://pacs.test/")
         };
         let w = DicomWeb::new(c).expect("valid");

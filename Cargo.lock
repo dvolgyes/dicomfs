@@ -654,6 +654,7 @@ name = "dicomfs-dicomweb"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "dicom-core",
  "dicom-dictionary-std",
  "dicom-json",

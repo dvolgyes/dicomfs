@@ -29,7 +29,7 @@ The mounted tree and the optional disk cache contain protected health informatio
   It must be a directory that only you can access; the default, `$XDG_RUNTIME_DIR/dicomfs`, is in RAM on most systems.
 - The disk cache is not encrypted.
   Put it on an encrypted volume, or do not use it.
-- Plain `http` is refused for hosts other than the loopback interface, because patient data and the token would cross the network unencrypted.
+- Plain `http` is refused for hosts other than the loopback interface, because patient data and the credentials would cross the network unencrypted.
   `--allow-insecure-http` removes this protection.
 - DIMSE has no encryption, and the peer knows dicomfs only by its AE title.
   Use DIMSE on trusted networks only; dicomfs logs a warning for a host other than loopback.
@@ -50,8 +50,22 @@ DICOMFS_TOKEN=... target/release/dicomfs mount ~/pacs --dicomweb-url https://pac
 The mount stays until dicomfs receives SIGINT (Ctrl-C) or SIGTERM.
 It then unmounts.
 
-The token comes from `--token-file` or from the environment variable `DICOMFS_TOKEN`.
-A token file must be a regular file of yours that only you can read (`chmod 600`).
+### Credentials
+
+dicomfs sends one of these to a DICOMweb service:
+
+- A bearer token, from `--token-file` or from the environment variable `DICOMFS_TOKEN`.
+- A user name and password (HTTP Basic), from `--username` and from `--password-file` or the environment variable `DICOMFS_PASSWORD`.
+
+```sh
+DICOMFS_PASSWORD=... target/release/dicomfs mount ~/pacs --dicomweb-url https://pacs.example/dicom-web --username alice
+```
+
+A flag has priority over an environment variable.
+`--username` and `--token-file` exclude each other; with `--username`, `DICOMFS_TOKEN` is ignored.
+A token or password file must be a regular file of yours that only you can read (`chmod 600`).
+One line end at the end of a password file is not part of the password.
+Secrets are never given as flag values, because other users can see command lines.
 
 ### Static binary
 
@@ -247,6 +261,8 @@ It is off by default.
 | -- | -- | -- |
 | `--dicomweb-url URL` | none | Root of the DICOMweb service |
 | `--token-file FILE` | `DICOMFS_TOKEN` | File that holds the bearer token (mode 0600) |
+| `--username USER` | none | User name for HTTP Basic authentication; excludes `--token-file` |
+| `--password-file FILE` | `DICOMFS_PASSWORD` | File that holds the password of `--username` (mode 0600) |
 | `--ca-file FILE` | none | PEM certificate authorities to trust in addition to the system roots; only you or root may write to the file |
 | `--request-timeout TIME` | 30s | Limit of one search (DIMSE: of each wait for a message), of each wait for data during a retrieve, and of each wait during a store |
 | `--max-listing-bytes SIZE` | 64MiB | Most bytes of one search response (DIMSE: of all matches of one C-FIND) |

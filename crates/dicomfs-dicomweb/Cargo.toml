@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 dicom-core.workspace = true
 dicom-dictionary-std.workspace = true
 dicom-json.workspace = true

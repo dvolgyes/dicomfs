@@ -27,7 +27,7 @@ fn dimse(server: &Orthanc) -> Dimse {
 fn dicomweb(server: &Orthanc) -> DicomWeb {
     DicomWeb::new(dicomfs_dicomweb::Config {
         url: server.dicomweb().parse().expect("URL"),
-        token: None,
+        auth: None,
         timeout: Duration::from_secs(30),
         max_listing_bytes: 64 << 20,
         allow_insecure_http: false,

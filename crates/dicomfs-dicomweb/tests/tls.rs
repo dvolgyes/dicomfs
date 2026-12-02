@@ -74,7 +74,7 @@ fn config(port: u16, ca: Option<Vec<u8>>) -> Config {
         url: format!("https://localhost:{port}/dicom-web")
             .parse()
             .expect("URL"),
-        token: None,
+        auth: None,
         timeout: Duration::from_secs(5),
         max_listing_bytes: 1 << 20,
         allow_insecure_http: false,
