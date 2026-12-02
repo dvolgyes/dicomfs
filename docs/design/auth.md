@@ -1,6 +1,6 @@
 # Design: authentication with the server
 
-Status: accepted, implemented in steps.
+Status: accepted, implemented.
 
 ## Context
 
@@ -99,6 +99,8 @@ Residual risks, owner: the user.
   dicomfs refuses identities of more than 65 000 bytes, the limit of the request format.
 - With `--allow-insecure-dimse` or `--allow-insecure-http`, credentials cross the network in clear.
 - A rejected association does not say why; a wrong passcode shows as "the server rejected the association".
+- Orthanc ignores User Identity Negotiation, so only the scripted DIMSE server of the tests checks the identity that dicomfs sends.
+  No test runs against a real archive that checks it.
 
 ## Alternatives considered
 
@@ -115,3 +117,5 @@ Residual risks, owner: the user.
 4. TLS and client certificate for DIMSE.
 5. User Identity Negotiation for DIMSE.
 6. Tests against Orthanc with authentication and DICOM TLS.
+   Orthanc runs with HTTP Basic authentication, and with DICOM TLS that requires a client certificate from the test CA.
+   The tests use the backends and the `dicomfs mount` command, with the password from a file and from `DICOMFS_PASSWORD`.

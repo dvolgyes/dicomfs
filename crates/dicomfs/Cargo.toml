@@ -31,7 +31,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 [dev-dependencies]
 dicom-dictionary-std.workspace = true
 dicomfs-testkit = { workspace = true, features = ["orthanc"] }
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "signal"] }
 
 [lints]
 workspace = true

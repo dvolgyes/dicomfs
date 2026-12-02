@@ -374,6 +374,7 @@ cargo nextest run --workspace --all-features
 
 - Profile `it` runs the tests against Orthanc in docker:
   `cargo nextest run --workspace --all-features --profile it -E 'test(/^it_/)'`.
+  They include Orthanc with HTTP Basic authentication, and with DICOM TLS that requires a client certificate, through the backends and through the `dicomfs mount` command.
 - Profile `fuzz` runs the slow property tests with damaged input:
   `PROPTEST_CASES=4000 cargo nextest run --workspace --all-features --profile fuzz`.
 - Profile `speed` measures uploads and downloads against Orthanc in docker, with each backend, through the mount and through the backend alone:

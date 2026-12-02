@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-orthanc = ["dep:reqwest"]
+orthanc = ["dep:rcgen", "dep:reqwest", "dep:serde_json", "dep:tempfile"]
 
 [dependencies]
 async-trait.workspace = true
@@ -17,7 +17,10 @@ dicom-dictionary-std.workspace = true
 dicom-object.workspace = true
 dicomfs-core.workspace = true
 jiff.workspace = true
+rcgen = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "time"] }
 
 [dev-dependencies]

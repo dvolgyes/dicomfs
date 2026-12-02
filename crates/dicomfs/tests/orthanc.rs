@@ -7,9 +7,10 @@ mod common;
 
 use std::{
     fs,
-    io::Cursor,
+    io::{self, Cursor},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,7 +19,14 @@ use common::{dicomweb, dimse, settings};
 use dicom_dictionary_std::uids;
 use dicomfs::Uploading;
 use dicomfs_core::{Backend, Upload, validate};
-use dicomfs_testkit::{Archive, contract::same_data_set, fixture, orthanc::Orthanc};
+use dicomfs_testkit::{
+    Archive,
+    contract::same_data_set,
+    fixture,
+    orthanc::{AE_TITLE, Options, Orthanc, Pki},
+};
+use nix::{sys::signal::Signal, unistd::Pid};
+use tempfile::TempDir;
 
 fn files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -274,4 +282,141 @@ fn it_uploads_keep_the_transfer_syntax_over_dicomweb() {
 #[test]
 fn it_uploads_keep_the_transfer_syntax_over_dimse() {
     keeps_syntaxes(dimse, |s| dicomweb(s), same_data_set);
+}
+
+/// A `dicomfs mount` process. Dropping it sends SIGTERM, which unmounts.
+struct Process {
+    child: Child,
+    dir: TempDir,
+    log: PathBuf,
+}
+
+impl Process {
+    /// Starts `dicomfs mount` with `args` and `env`, and waits until the mount shows its root.
+    fn mount(args: &[&str], env: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point");
+        let log = dir.path().with_extension("log");
+        let child = Command::new(env!("CARGO_BIN_EXE_dicomfs"))
+            .arg("mount")
+            .arg(dir.path())
+            .args(args)
+            .env_remove("DICOMFS_TOKEN")
+            .env_remove("DICOMFS_PASSWORD")
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stderr(fs::File::create(&log).expect("log file"))
+            .spawn()
+            .expect("dicomfs starts");
+        let mut p = Self { child, dir, log };
+        let end = Instant::now() + Duration::from_secs(30);
+        while !p.dir.path().join("studies").exists() {
+            let ended = p.child.try_wait().expect("wait");
+            assert!(ended.is_none(), "dicomfs ended: {ended:?}\n{}", p.log());
+            assert!(Instant::now() < end, "no mount within 30 s\n{}", p.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        p
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn at(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let pid = Pid::from_raw(i32::try_from(self.child.id()).expect("process id"));
+        let _ = nix::sys::signal::kill(pid, Signal::SIGTERM);
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.log);
+    }
+}
+
+/// Writes `content` to a new file of `dir` with `mode`.
+fn file(dir: &Path, name: &str, content: &str, mode: u32) -> String {
+    let p = dir.join(name);
+    fs::write(&p, content).expect("file");
+    fs::set_permissions(&p, fs::Permissions::from_mode(mode)).expect("mode");
+    p.to_str().expect("UTF-8 path").to_owned()
+}
+
+/// Asserts that the mount shows every instance of the standard fixture.
+fn shows_the_archive(p: &Process) {
+    let a = Archive::standard();
+    for k in a.keys() {
+        let path = p.at(&format!(
+            "studies/{}/{}/{}.dcm",
+            k.study, k.series, k.instance
+        ));
+        let data = fs::read(&path).unwrap_or_else(|e| panic!("{k:?}: {e}\n{}", p.log()));
+        assert!(
+            same_data_set(&data, &a.content(&k).expect("content")),
+            "{k:?}"
+        );
+    }
+}
+
+/// The command reads the credentials from its flags, files and environment, and the server
+/// accepts them: HTTP Basic for DICOMweb; DICOM TLS with a client certificate, and a user
+/// identity, for DIMSE.
+#[test]
+fn it_the_command_mounts_a_server_that_needs_credentials() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let pki = Pki::generate();
+    let options = Options {
+        user: Some(("alice", "s3cret")),
+        tls: Some(&pki),
+    };
+    let server = rt.block_on(Orthanc::start_with(&fixture::standard(), options));
+    let secrets = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("secrets");
+    let s = secrets.path();
+    let password = file(s, "password", "s3cret\n", 0o600);
+    let wrong = file(s, "wrong", "secret\n", 0o600);
+    let ca = file(s, "ca.pem", &pki.ca, 0o644);
+    let cert = file(s, "client.pem", &pki.client_cert, 0o644);
+    let key = file(s, "client.key", &pki.client_key, 0o600);
+    let url = server.dicomweb();
+    let web = ["--dicomweb-url", &url, "--username", "alice"];
+
+    let p = Process::mount(&web, &[("DICOMFS_PASSWORD", "s3cret")]);
+    shows_the_archive(&p);
+    drop(p);
+
+    let p = Process::mount(&[&web[..], &["--password-file", &wrong]].concat(), &[]);
+    let e = fs::read_dir(p.at("studies")).map(|_| ());
+    assert_eq!(
+        e.as_ref().map_err(io::Error::kind),
+        Err(io::ErrorKind::PermissionDenied),
+        "{e:?}\n{}",
+        p.log()
+    );
+    drop(p);
+
+    let (host, port) = server.dimse();
+    let port = port.to_string();
+    let dimse = [
+        "--dimse-host",
+        &host,
+        "--dimse-port",
+        &port,
+        "--called-ae",
+        AE_TITLE,
+        "--dimse-tls",
+        "--ca-file",
+        &ca,
+        "--client-cert",
+        &cert,
+        "--client-key",
+        &key,
+        "--username",
+        "alice",
+        "--password-file",
+        &password,
+    ];
+    let p = Process::mount(&dimse, &[]);
+    shows_the_archive(&p);
 }

@@ -2,17 +2,21 @@
 
 use std::time::Duration;
 
-use dicomfs_core::{Backend, PatientQuery, StudyQuery};
+use dicomfs_core::{Backend, BackendError, ClientCert, PatientQuery, StudyQuery};
 use dicomfs_dicomweb::DicomWeb;
-use dicomfs_dimse::{Config, Dimse};
+use dicomfs_dimse::{Config, Dimse, Identity, Tls};
 use dicomfs_testkit::{
     Archive, contract, fixture,
-    orthanc::{AE_TITLE, Orthanc},
+    orthanc::{AE_TITLE, Options, Orthanc, Pki},
 };
 
 fn dimse(server: &Orthanc) -> Dimse {
+    Dimse::new(config(server)).expect("valid configuration")
+}
+
+fn config(server: &Orthanc) -> Config {
     let (host, port) = server.dimse();
-    Dimse::new(Config {
+    Config {
         host,
         port,
         called: AE_TITLE.into(),
@@ -23,8 +27,7 @@ fn dimse(server: &Orthanc) -> Dimse {
         tls: None,
         identity: None,
         allow_insecure: false,
-    })
-    .expect("valid configuration")
+    }
 }
 
 fn dicomweb(server: &Orthanc) -> DicomWeb {
@@ -98,4 +101,54 @@ async fn it_dimse_and_dicomweb_show_the_same_archive() {
         }
     }
     assert_eq!(fetched, Archive::standard().keys().len());
+}
+
+fn tls(pki: &Pki, cert: Option<(&str, &str)>) -> Tls {
+    Tls {
+        ca: Some(pki.ca.clone().into_bytes()),
+        client_cert: cert.map(|(c, k)| ClientCert::new(c.into(), k.into())),
+    }
+}
+
+/// Orthanc ignores the user identity; the test shows that sending one does no harm.
+#[tokio::test]
+async fn it_orthanc_over_dicom_tls_meets_the_contract() {
+    let pki = Pki::generate();
+    let options = Options {
+        tls: Some(&pki),
+        ..Options::default()
+    };
+    let server = Orthanc::start_with(&fixture::standard(), options).await;
+    let client = Some((pki.client_cert.as_str(), pki.client_key.as_str()));
+    let b = Dimse::new(Config {
+        tls: Some(tls(&pki, client)),
+        identity: Some(Identity::Password {
+            user: "alice".into(),
+            password: "s3cret".into(),
+        }),
+        ..config(&server)
+    })
+    .expect("valid configuration");
+    contract::run(&b, &Archive::standard(), contract::Fidelity::DataSet).await;
+
+    let stranger = Pki::generate();
+    let strange = Some((stranger.client_cert.as_str(), stranger.client_key.as_str()));
+    let cases = [
+        None,
+        Some(tls(&pki, None)),
+        Some(tls(&pki, strange)),
+        Some(tls(&stranger, client)),
+    ];
+    for (n, tls) in cases.into_iter().enumerate() {
+        let b = Dimse::new(Config {
+            tls,
+            ..config(&server)
+        })
+        .expect("valid configuration");
+        let r = b.studies(&StudyQuery::all(10)).await;
+        assert!(
+            matches!(r, Err(BackendError::Unavailable(_))),
+            "case {n}: {r:?}"
+        );
+    }
 }

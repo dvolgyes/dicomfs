@@ -710,7 +710,10 @@ dependencies = [
  "dicom-object",
  "dicomfs-core",
  "jiff",
+ "rcgen",
  "reqwest",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
