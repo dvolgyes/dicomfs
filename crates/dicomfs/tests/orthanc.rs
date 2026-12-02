@@ -1,6 +1,6 @@
-//! End-to-end tests through a kernel mount over a real Orthanc server, with each backend, and
-//! over a pynetdicom server that checks the DIMSE user identity. Need Docker and
-//! `/dev/fuse`; run in the `it` profile.
+//! End-to-end tests through a kernel mount over a real Orthanc server, with each backend, also
+//! through an nginx proxy that checks a bearer token, and over a pynetdicom server that checks
+//! the DIMSE user identity. Need Docker and `/dev/fuse`; run in the `it` profile.
 
 #![allow(clippy::missing_panics_doc)]
 
@@ -25,6 +25,7 @@ use dicomfs_testkit::{
     contract::same_data_set,
     fixture,
     orthanc::{AE_TITLE, Options, Orthanc, Pki},
+    proxy::Proxy,
     pynetdicom::{self, Expect, Pynetdicom},
 };
 use nix::{sys::signal::Signal, unistd::Pid};
@@ -509,4 +510,60 @@ fn it_the_command_sends_its_dimse_identity() {
         2,
         "{log}"
     );
+}
+
+/// The command gives the bearer token of its file or command, and the client certificate,
+/// to nginx in front of Orthanc. The token command runs again when nginx takes a new token.
+#[test]
+fn it_the_command_mounts_through_a_proxy_with_a_token() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let server = rt.block_on(Orthanc::start(&fixture::standard()));
+    let pki = Pki::generate();
+    let proxy = Proxy::start(&server, &pki, &["first"], true);
+    let secrets = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("secrets");
+    let s = secrets.path();
+    let token = file(s, "token", "first\n", 0o600);
+    let wrong = file(s, "wrong", "second\n", 0o600);
+    let ca = file(s, "ca.pem", &pki.ca, 0o644);
+    let cert = file(s, "client.pem", &pki.client_cert, 0o644);
+    let key = file(s, "client.key", &pki.client_key, 0o600);
+    let script = file(s, "token.sh", &format!("cat '{token}'"), 0o700);
+    let command = format!("sh {script}");
+    let url = proxy.dicomweb();
+    let web = [
+        "--dicomweb-url",
+        &url,
+        "--ca-file",
+        &ca,
+        "--client-cert",
+        &cert,
+        "--client-key",
+        &key,
+    ];
+
+    let p = Process::mount(&[&web[..], &["--token-file", &token]].concat(), &[]);
+    shows_the_archive(&p);
+    drop(p);
+
+    let p = Process::mount(&web, &[("DICOMFS_TOKEN", "first")]);
+    assert_eq!(
+        studies(&p).expect("studies"),
+        Archive::standard().studies().len()
+    );
+    drop(p);
+
+    let p = Process::mount(&[&web[..], &["--token-file", &wrong]].concat(), &[]);
+    let e = studies(&p);
+    assert_eq!(
+        e.as_ref().map_err(io::Error::kind),
+        Err(io::ErrorKind::PermissionDenied),
+        "{e:?}\n{}",
+        p.log()
+    );
+    drop(p);
+
+    let p = Process::mount(&[&web[..], &["--token-command", &command]].concat(), &[]);
+    fs::write(&token, "second\n").expect("token");
+    proxy.allow(&["second"]);
+    shows_the_archive(&p);
 }

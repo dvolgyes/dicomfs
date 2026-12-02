@@ -203,6 +203,11 @@ impl Orthanc {
         (host.to_owned(), port.parse().expect("port number"))
     }
 
+    /// ID of the Docker container.
+    pub(crate) fn container(&self) -> &str {
+        &self.container
+    }
+
     fn request(&self, http: &Client, method: Method, path: &str) -> RequestBuilder {
         let r = http.request(method, format!("{}{path}", self.root));
         match &self.user {

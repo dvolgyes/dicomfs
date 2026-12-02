@@ -13,6 +13,8 @@ pub mod fixture;
 #[cfg(feature = "orthanc")]
 pub mod orthanc;
 #[cfg(feature = "orthanc")]
+pub mod proxy;
+#[cfg(feature = "orthanc")]
 pub mod pynetdicom;
 
 pub use archive::Archive;

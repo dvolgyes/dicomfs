@@ -122,3 +122,7 @@ Residual risks, owner: the user.
    The tests use the backends and the `dicomfs mount` command, with the password from a file and from `DICOMFS_PASSWORD`.
 7. Tests against a pynetdicom server that checks the user identity, with and without DICOM TLS.
    The test certificates have the extensions that the strict X.509 checks of OpenSSL require, because Python 3.13 enables these checks.
+8. Tests through nginx, with OpenSSL, in front of Orthanc, for DICOMweb.
+   nginx needs a bearer token and a client certificate from the test CA.
+   The tests use the backend and the `dicomfs mount` command, with the token from a file, from `DICOMFS_TOKEN` and from a token command.
+   nginx then takes a new token, and the tests count the runs of the token command: one more run for a listing, and one for a store, which fails once.

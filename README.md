@@ -372,9 +372,10 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
 cargo nextest run --workspace --all-features
 ```
 
-- Profile `it` runs the tests against Orthanc and pynetdicom in docker:
+- Profile `it` runs the tests against Orthanc, nginx and pynetdicom in docker:
   `cargo nextest run --workspace --all-features --profile it -E 'test(/^it_/)'`.
   They include Orthanc with HTTP Basic authentication, and with DICOM TLS that requires a client certificate, through the backends and through the `dicomfs mount` command.
+  nginx, with OpenSSL, is a proxy in front of Orthanc that needs a bearer token and a client certificate for DICOMweb; the tests change the token that it takes, and the token command follows.
   Orthanc ignores the DIMSE user identity, so a small pynetdicom server (`crates/dicomfs-testkit/pynetdicom/scp.py`) checks it: user name, passcode and JSON Web Token, also over DICOM TLS with a client certificate.
   Its image is built from a pinned Python image and pinned, hash-checked wheels, which the first run downloads.
 - Profile `fuzz` runs the slow property tests with damaged input:
