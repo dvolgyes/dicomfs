@@ -277,4 +277,5 @@ cargo nextest run --workspace --all-features
   It prints the median speed and the speed of each trial, and fails only when a transfer is incomplete or wrong.
   `DICOMFS_SPEED_FILES` (500 files, with sizes spread on a log scale from 100 KiB to 2 MiB) and `DICOMFS_SPEED_TRIALS` (5) change the load.
   One set of files must fit in the memory cache (512 MiB, about 800 files), else the second `cp -r` also downloads files from the server.
+  Orthanc keeps all uploaded files in RAM, about 6.2 GiB with the defaults, so that its disk writes do not disturb the measurement.
 - The mount tests need `/dev/fuse`.

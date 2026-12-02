@@ -12,6 +12,9 @@ pub const IMAGE: &str =
 /// AE title of the DIMSE service.
 pub const AE_TITLE: &str = "ORTHANC";
 
+/// Directory of the index and the files in the image.
+const STORAGE: &str = "/var/lib/orthanc/db";
+
 #[derive(Debug)]
 pub struct Orthanc {
     container: String,
@@ -22,7 +25,18 @@ pub struct Orthanc {
 impl Orthanc {
     /// Starts a server, waits until it answers, and stores `files` (Part 10) in it.
     pub async fn start(files: &[Vec<u8>]) -> Self {
-        let container = docker(&[
+        Self::launch(files, &[]).await
+    }
+
+    /// As [`Self::start`], but the server keeps its index and files in RAM, in a tmpfs of
+    /// at most `bytes`, so that disk writes do not disturb measurements.
+    pub async fn start_in_memory(files: &[Vec<u8>], bytes: u64) -> Self {
+        let tmpfs = format!("{STORAGE}:rw,size={bytes}");
+        Self::launch(files, &["--tmpfs", &tmpfs]).await
+    }
+
+    async fn launch(files: &[Vec<u8>], extra: &[&str]) -> Self {
+        let mut args = vec![
             "run",
             "-d",
             "--rm",
@@ -40,8 +54,10 @@ impl Orthanc {
             "ORTHANC__DICOM_ALWAYS_ALLOW_GET=true",
             "-e",
             "ORTHANC__DEFAULT_ENCODING=Utf8",
-            IMAGE,
-        ]);
+        ];
+        args.extend_from_slice(extra);
+        args.push(IMAGE);
+        let container = docker(&args);
         let server = Self {
             root: format!("http://{}", docker(&["port", &container, "8042/tcp"])),
             dimse: docker(&["port", &container, "4242/tcp"]),

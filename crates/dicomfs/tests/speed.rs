@@ -6,7 +6,8 @@
 //! fail on a slow result. The file sizes spread evenly on a log scale from 100 KiB to 2 MiB.
 //! `DICOMFS_SPEED_FILES` and `DICOMFS_SPEED_TRIALS` change the load. The second `cp -r` reads
 //! from the memory cache only while one set of files fits in it. Parallel transfers get the
-//! files in turn, so each gets the same mix of sizes.
+//! files in turn, so each gets the same mix of sizes. Orthanc keeps all files of all trials in
+//! RAM, so that its disk writes do not disturb the measurement.
 
 #![allow(clippy::missing_panics_doc, clippy::print_stderr)]
 
@@ -31,6 +32,8 @@ use tokio::{runtime::Runtime, task::JoinSet};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const WRITERS: usize = 4;
+/// Sets of files that one trial stores.
+const SETS: u64 = 4;
 const SMALLEST: f64 = 100.0 * 1024.0;
 const LARGEST: f64 = 2.0 * MIB;
 
@@ -74,6 +77,14 @@ fn size(i: u32, count: u32) -> usize {
         f64::from(i) / f64::from(count - 1)
     };
     (SMALLEST * (LARGEST / SMALLEST).powf(at)) as usize
+}
+
+/// Bytes that the server stores over all trials, with room for its index.
+fn stored(load: Load) -> u64 {
+    let set: u64 = (0..load.files)
+        .map(|i| size(i, load.files) as u64 + (64 << 10))
+        .sum();
+    set * SETS * u64::from(load.trials) + (256 << 20)
 }
 
 /// Instances of one transfer, with their source files.
@@ -369,7 +380,7 @@ fn measure<B: Backend + Upload + 'static>(
     }
     let load = Load::from_env();
     let rt = Runtime::new().expect("runtime");
-    let server = rt.block_on(Orthanc::start(&[]));
+    let server = rt.block_on(Orthanc::start_in_memory(&[], stored(load)));
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("work directory");
     let spool = std::env::var_os("XDG_RUNTIME_DIR")
         .map_or_else(
