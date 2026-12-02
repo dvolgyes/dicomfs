@@ -7,7 +7,24 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+fake = ["dep:dicomfs-testkit"]
+
 [dependencies]
+clap = { workspace = true, features = ["derive"] }
+dicomfs-core.workspace = true
+dicomfs-testkit = { workspace = true, optional = true }
+dicomfs-vfs.workspace = true
+fuser.workspace = true
+jiff.workspace = true
+nix = { workspace = true, features = ["user"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "macros"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+dicomfs-testkit.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

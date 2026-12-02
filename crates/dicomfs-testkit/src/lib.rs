@@ -92,6 +92,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failures_apply_to_one_operation_until_cleared() {
+        let b = FakeBackend::new(Archive::standard());
+        let q = PatientQuery { limit: 10 };
+        b.set_failure(Op::Patients, Some(|| dicomfs_core::BackendError::Timeout));
+        assert!(matches!(
+            b.patients(&q).await,
+            Err(dicomfs_core::BackendError::Timeout)
+        ));
+        let all = dicomfs_core::StudyQuery::all(10);
+        assert_eq!(b.studies(&all).await.expect("studies").items.len(), 5);
+        b.set_failure(Op::Patients, None);
+        assert!(b.patients(&q).await.is_ok());
+        assert_eq!(b.calls(Op::Patients), 2);
+    }
+
+    #[tokio::test]
     async fn updates_change_later_answers() {
         let b = FakeBackend::new(Archive::default());
         let q = dicomfs_core::StudyQuery::all(10);

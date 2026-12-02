@@ -10,7 +10,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::Archive;
 
-/// A backend operation, for call counting and latency injection.
+/// A backend operation, for call counting and latency and failure injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
     Patients,
@@ -20,7 +20,7 @@ pub enum Op {
     Fetch,
 }
 
-/// In-memory backend over an [`Archive`], with call counters and injected latency.
+/// In-memory backend over an [`Archive`], with call counters and injected latency and failures.
 #[derive(Debug)]
 pub struct FakeBackend {
     id: BackendId,
@@ -32,6 +32,7 @@ struct State {
     archive: Archive,
     calls: HashMap<Op, usize>,
     latency: HashMap<Op, Duration>,
+    failures: HashMap<Op, fn() -> BackendError>,
 }
 
 impl FakeBackend {
@@ -55,6 +56,16 @@ impl FakeBackend {
         self.lock().latency.insert(op, d);
     }
 
+    /// Makes every later call of `op` fail, after its latency, with the error `e` makes.
+    /// `None` ends the failures.
+    pub fn set_failure(&self, op: Op, e: Option<fn() -> BackendError>) {
+        let mut s = self.lock();
+        match e {
+            Some(e) => s.failures.insert(op, e),
+            None => s.failures.remove(&op),
+        };
+    }
+
     /// Changes the server content, as an upload or deletion would.
     pub fn update(&self, f: impl FnOnce(&mut Archive)) {
         f(&mut self.lock().archive);
@@ -64,7 +75,7 @@ impl FakeBackend {
         self.state.lock().expect("fake backend lock")
     }
 
-    async fn enter(&self, op: Op) -> Archive {
+    async fn enter(&self, op: Op) -> Result<Archive, BackendError> {
         let delay = {
             let mut s = self.lock();
             *s.calls.entry(op).or_default() += 1;
@@ -73,7 +84,11 @@ impl FakeBackend {
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
         }
-        self.lock().archive.clone()
+        let s = self.lock();
+        match s.failures.get(&op) {
+            Some(e) => Err(e()),
+            None => Ok(s.archive.clone()),
+        }
     }
 }
 
@@ -102,7 +117,7 @@ impl Backend for FakeBackend {
     }
 
     async fn patients(&self, q: &PatientQuery) -> Result<Listing<Patient>, BackendError> {
-        let studies = limited(self.enter(Op::Patients).await.studies(), q.limit);
+        let studies = limited(self.enter(Op::Patients).await?.studies(), q.limit);
         Ok(Listing {
             items: Patient::from_studies(&studies.items),
             truncated: studies.truncated,
@@ -110,7 +125,7 @@ impl Backend for FakeBackend {
     }
 
     async fn studies(&self, q: &StudyQuery) -> Result<Listing<Study>, BackendError> {
-        let studies = self.enter(Op::Studies).await.studies();
+        let studies = self.enter(Op::Studies).await?.studies();
         let matching = studies
             .into_iter()
             .filter(|s| q.uid.as_ref().is_none_or(|u| *u == s.uid))
@@ -128,17 +143,17 @@ impl Backend for FakeBackend {
     }
 
     async fn series(&self, study: &Uid) -> Result<Vec<Series>, BackendError> {
-        Ok(self.enter(Op::Series).await.series(study))
+        Ok(self.enter(Op::Series).await?.series(study))
     }
 
     async fn instances(&self, study: &Uid, series: &Uid) -> Result<Vec<Instance>, BackendError> {
-        Ok(self.enter(Op::Instances).await.instances(study, series))
+        Ok(self.enter(Op::Instances).await?.instances(study, series))
     }
 
     async fn fetch(&self, key: &InstanceKey, sink: &mut Sink<'_>) -> Result<u64, BackendError> {
         let content = self
             .enter(Op::Fetch)
-            .await
+            .await?
             .content(key)
             .ok_or(BackendError::NotFound)?;
         sink.write_all(&content).await?;

@@ -1,0 +1,123 @@
+//! Mounting and unmounting.
+
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, OnceLock},
+    thread,
+    time::Duration,
+};
+
+use dicomfs_core::Backend;
+use dicomfs_vfs::{Options, Tree};
+use fuser::{Config, MountOption, Session, SessionUnmounter};
+use tokio::{runtime::Handle, sync::oneshot};
+
+use crate::fs::{Fs, Setup};
+
+/// Settings of one mount.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub tree: Options,
+    /// How long the kernel keeps names and attributes, except those of files of unknown size.
+    pub kernel_ttl: Duration,
+    /// Most inode numbers kept for nodes the kernel holds no reference to.
+    pub max_idle: usize,
+}
+
+/// A mounted filesystem. Dropping it unmounts.
+#[derive(Debug)]
+pub struct Mount {
+    unmounter: SessionUnmounter,
+    session: Option<thread::JoinHandle<io::Result<()>>>,
+    ended: Option<oneshot::Receiver<()>>,
+}
+
+/// Mounts the tree over `backend` read-only at `at`. Backend calls run on `rt`.
+///
+/// Fails when the kernel does not support parallel directory operations, because without them
+/// one slow lookup blocks every other lookup in its directory.
+pub fn mount(
+    backend: Arc<dyn Backend>,
+    at: &Path,
+    settings: Settings,
+    rt: Handle,
+) -> io::Result<Mount> {
+    let notifier = Arc::new(OnceLock::new());
+    let setup = Setup {
+        rt,
+        notifier: Arc::clone(&notifier),
+        owner: (
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        ),
+        kernel_ttl: settings.kernel_ttl,
+        max_idle: settings.max_idle,
+        mounted: settings.tree.mounted,
+    };
+    let fs = Fs::new(Tree::new(backend, settings.tree), setup);
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::RO,
+        MountOption::FSName("dicomfs".into()),
+        MountOption::Subtype("dicomfs".into()),
+        MountOption::DefaultPermissions,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoExec,
+    ];
+    config.n_threads = Some(1);
+    let mut session = Session::new(fs, at, &config)?;
+    let _ = notifier.set(session.notifier());
+    let unmounter = session.unmount_callable();
+    let (done, ended) = oneshot::channel();
+    let session = thread::Builder::new()
+        .name("dicomfs-fuse".into())
+        .spawn(move || {
+            let r = session.run();
+            let _ = done.send(());
+            r
+        })?;
+    Ok(Mount {
+        unmounter,
+        session: Some(session),
+        ended: Some(ended),
+    })
+}
+
+impl Mount {
+    /// Completes when the session ends without [`Mount::unmount`], for example after
+    /// `fusermount3 -u`.
+    pub async fn ended(&mut self) {
+        if let Some(rx) = &mut self.ended {
+            let _ = rx.await;
+            self.ended = None;
+        }
+    }
+
+    /// Unmounts and waits for the session to end. Fails while a file is in use.
+    pub fn unmount(mut self) -> io::Result<()> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        if self.session.is_none() {
+            return Ok(());
+        }
+        self.unmounter.unmount()?;
+        match self.session.take() {
+            Some(t) => t
+                .join()
+                .map_err(|_| io::Error::other("the FUSE session thread panicked"))?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            tracing::error!(error = %e, "unmount failed");
+        }
+    }
+}

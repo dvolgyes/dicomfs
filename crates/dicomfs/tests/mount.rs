@@ -1,0 +1,307 @@
+//! End-to-end tests through a real kernel mount over the fake backend.
+//!
+//! Each test mounts its own filesystem. Without `/dev/fuse` the tests pass after printing
+//! `SKIPPED` to stderr.
+
+#![allow(clippy::missing_panics_doc)]
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use dicomfs::{Mount, Settings};
+use dicomfs_core::{BackendError, InstanceKey};
+use dicomfs_testkit::{Archive, FakeBackend, Op, fixture};
+use dicomfs_vfs::{Options, TRUNCATED};
+use jiff::tz::TimeZone;
+use nix::errno::Errno;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use tempfile::TempDir;
+
+struct Mounted {
+    mount: Option<Mount>,
+    backend: Arc<FakeBackend>,
+    _rt: tokio::runtime::Runtime,
+    dir: TempDir,
+}
+
+#[allow(clippy::print_stderr)]
+fn mounted(limit: usize) -> Option<Mounted> {
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("SKIPPED: /dev/fuse is missing");
+        return None;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let backend = Arc::new(FakeBackend::new(Archive::standard()));
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point");
+    let settings = Settings {
+        tree: Options {
+            limit,
+            years: 2023..=2024,
+            tz: TimeZone::UTC,
+            mounted: SystemTime::now(),
+        },
+        kernel_ttl: Duration::from_secs(1),
+        max_idle: 1000,
+    };
+    let mount =
+        dicomfs::mount(backend.clone(), dir.path(), settings, rt.handle().clone()).expect("mount");
+    Some(Mounted {
+        mount: Some(mount),
+        backend,
+        _rt: rt,
+        dir,
+    })
+}
+
+impl Mounted {
+    fn path(&self, rel: &str) -> PathBuf {
+        self.dir.path().join(rel)
+    }
+
+    fn file(&self, k: &InstanceKey) -> PathBuf {
+        self.path(&format!(
+            "studies/{}/{}/{}.dcm",
+            k.study, k.series, k.instance
+        ))
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name().into_string().expect("UTF-8"))
+        .collect();
+    out.sort();
+    out
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).expect("read_dir") {
+        let p = e.expect("entry").path();
+        if p.is_dir() {
+            out.extend(files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn errno(r: io::Result<impl Sized>) -> Option<Errno> {
+    r.err().and_then(|e| e.raw_os_error()).map(Errno::from_raw)
+}
+
+fn first_key() -> InstanceKey {
+    Archive::standard().keys()[0].clone()
+}
+
+#[test]
+fn every_instance_reads_back_byte_for_byte() {
+    let Some(m) = mounted(100) else { return };
+    let a = Archive::standard();
+    for k in a.keys() {
+        let data = fs::read(m.file(&k)).expect("read");
+        assert_eq!(data, *a.content(&k).expect("content"), "{k:?}");
+    }
+}
+
+/// Whether `dates/` shows the instance: study 4 has a partial date, and study 5 is from 1965,
+/// before the mounted years.
+fn in_dates(k: &InstanceKey) -> bool {
+    ![4, 5]
+        .map(fixture::study_uid)
+        .contains(&k.study.as_str().to_owned())
+}
+
+#[test]
+fn every_view_reaches_every_instance() {
+    let Some(m) = mounted(100) else { return };
+    assert_eq!(names(m.dir.path()), ["dates", "patients", "studies"]);
+    let a = Archive::standard();
+    for view in ["patients", "studies", "dates"] {
+        let mut found: Vec<Vec<u8>> = files(&m.path(view))
+            .iter()
+            .map(|p| fs::read(p).expect("read"))
+            .collect();
+        let mut expected: Vec<Vec<u8>> = a
+            .keys()
+            .iter()
+            .filter(|k| view != "dates" || in_dates(k))
+            .map(|k| a.content(k).expect("content").to_vec())
+            .collect();
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected, "{view}");
+    }
+}
+
+#[test]
+fn the_size_is_known_after_the_first_open() {
+    let Some(m) = mounted(100) else { return };
+    let p = m.file(&first_key());
+    assert_eq!(fs::metadata(&p).expect("stat").len(), 0);
+    let data = fs::read(&p).expect("read");
+    assert_ne!(data.len(), 0);
+    assert_eq!(fs::metadata(&p).expect("stat").len(), data.len() as u64);
+}
+
+#[test]
+fn only_the_owner_can_read() {
+    let Some(m) = mounted(100) else { return };
+    let uid = nix::unistd::getuid().as_raw();
+    for (p, mode) in [
+        (m.path(""), 0o500),
+        (m.path("studies"), 0o500),
+        (m.file(&first_key()), 0o400),
+    ] {
+        let md = fs::metadata(&p).expect("stat");
+        assert_eq!(md.permissions().mode() & 0o7777, mode, "{p:?}");
+        assert_eq!(md.uid(), uid);
+    }
+}
+
+#[test]
+fn writes_are_refused() {
+    let Some(m) = mounted(100) else { return };
+    let existing = m.file(&first_key());
+    assert_eq!(errno(fs::File::create(m.path("new"))), Some(Errno::EROFS));
+    assert_eq!(errno(fs::create_dir(m.path("dir"))), Some(Errno::EROFS));
+    assert_eq!(errno(fs::remove_file(&existing)), Some(Errno::EROFS));
+    let rw = fs::OpenOptions::new().append(true).open(&existing);
+    assert_eq!(errno(rw), Some(Errno::EROFS));
+}
+
+#[test]
+fn backend_errors_reach_the_caller() {
+    let Some(m) = mounted(100) else { return };
+    let file = m.file(&first_key());
+    fs::metadata(&file).expect("stat");
+    m.backend
+        .set_failure(Op::Fetch, Some(|| BackendError::Unauthorized));
+    assert_eq!(errno(fs::read(&file)), Some(Errno::EACCES));
+    m.backend
+        .set_failure(Op::Patients, Some(|| BackendError::Timeout));
+    assert_eq!(
+        errno(fs::read_dir(m.path("patients"))),
+        Some(Errno::ETIMEDOUT)
+    );
+    m.backend.set_failure(
+        Op::Studies,
+        Some(|| BackendError::Unavailable("down".into())),
+    );
+    let study = m.path(&format!("studies/{}", fixture::study_uid(5)));
+    assert_eq!(errno(fs::metadata(study)), Some(Errno::EIO));
+}
+
+#[test]
+fn a_truncated_listing_shows_an_empty_marker() {
+    let Some(m) = mounted(2) else { return };
+    let marker = m.path(&format!("studies/{TRUNCATED}"));
+    assert!(names(&m.path("studies")).contains(&TRUNCATED.to_owned()));
+    assert_eq!(fs::read(&marker).expect("read"), b"");
+}
+
+#[test]
+fn lookups_run_in_parallel() {
+    let Some(m) = mounted(100) else { return };
+    m.backend
+        .set_latency(Op::Studies, Duration::from_millis(500));
+    let start = Instant::now();
+    thread::scope(|s| {
+        for i in 0..16 {
+            let p = m.path(&format!("studies/2.25.{}", 9000 + i));
+            s.spawn(move || assert_eq!(errno(fs::metadata(p)), Some(Errno::ENOENT)));
+        }
+    });
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_millis(1500),
+        "16 lookups took {took:?}"
+    );
+    assert_eq!(m.backend.calls(Op::Studies), 16);
+}
+
+#[test]
+fn a_slow_open_does_not_delay_a_listing() {
+    let Some(m) = mounted(100) else { return };
+    let file = m.file(&first_key());
+    let dir = file.parent().expect("series directory").to_owned();
+    fs::metadata(&file).expect("stat");
+    m.backend.set_latency(Op::Fetch, Duration::from_secs(3));
+    thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let start = Instant::now();
+            fs::read(&file).expect("read");
+            start.elapsed()
+        });
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        assert_ne!(names(&dir).len(), 0);
+        let listing = start.elapsed();
+        assert!(listing < Duration::from_secs(1), "listing took {listing:?}");
+        let read = reader.join().expect("reader");
+        assert!(read >= Duration::from_secs(3), "read took {read:?}");
+    });
+}
+
+#[test]
+fn standard_tools_copy_the_full_content() {
+    let Some(m) = mounted(100) else { return };
+    let out = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("output");
+    let tar = out.path().join("studies.tar");
+    let ok = Command::new("tar")
+        .arg("-cf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(m.dir.path())
+        .arg("studies")
+        .status()
+        .expect("tar");
+    assert!(ok.success());
+    let ok = Command::new("tar")
+        .arg("-xf")
+        .arg(&tar)
+        .arg("-C")
+        .arg(out.path())
+        .status()
+        .expect("tar");
+    assert!(ok.success());
+    let ok = Command::new("cp")
+        .arg("-r")
+        .arg(m.path("patients"))
+        .arg(out.path())
+        .status()
+        .expect("cp");
+    assert!(ok.success());
+    let a = Archive::standard();
+    for k in a.keys() {
+        let rel = format!("studies/{}/{}/{}.dcm", k.study, k.series, k.instance);
+        let data = fs::read(out.path().join(rel)).expect("extracted file");
+        assert_eq!(data, *a.content(&k).expect("content"));
+    }
+    let copied = files(&out.path().join("patients"));
+    assert_eq!(copied.len(), a.keys().len());
+    assert!(
+        copied
+            .iter()
+            .all(|p| fs::metadata(p).expect("stat").len() > 0)
+    );
+}
+
+#[test]
+fn unmount_leaves_an_empty_directory() {
+    let Some(mut m) = mounted(100) else { return };
+    fs::read(m.file(&first_key())).expect("read");
+    m.mount.take().expect("mounted").unmount().expect("unmount");
+    assert_eq!(names(m.dir.path()), Vec::<String>::new());
+}

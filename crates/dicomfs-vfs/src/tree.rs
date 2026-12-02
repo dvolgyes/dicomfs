@@ -1,12 +1,12 @@
 use std::{ops::RangeInclusive, sync::Arc, time::SystemTime};
 
 use dicomfs_core::{
-    Backend, BackendError, DateRange, Instance, Patient, PatientQuery, Series, Study, StudyQuery,
-    Uid,
+    Backend, BackendError, DateRange, Instance, Patient, PatientQuery, Series, Sink, Study,
+    StudyQuery, Uid,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
-use crate::{Anchor, Attr, Entry, Kind, Node, naming, time};
+use crate::{Anchor, Attr, Content, Entry, Kind, Node, naming, time};
 
 /// Name of the marker file in a listing that stopped at the limit.
 pub const TRUNCATED: &str = "_TRUNCATED_use_dates_or_query";
@@ -118,6 +118,14 @@ impl Tree {
             .await?
             .into_iter()
             .find(|e| e.name == name))
+    }
+
+    /// Writes the content of a file node to `sink` and returns its size.
+    pub async fn content(&self, c: &Content, sink: &mut Sink<'_>) -> Result<u64, BackendError> {
+        match c {
+            Content::Empty => Ok(0),
+            Content::Instance(k) => self.backend.fetch(k, sink).await,
+        }
     }
 
     /// Attributes of a node, or `None` when it no longer exists.
