@@ -1,0 +1,4 @@
+/target
+*.profraw
+/fuzz/artifacts
+/fuzz/corpus
