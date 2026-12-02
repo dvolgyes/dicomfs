@@ -15,6 +15,7 @@ use std::{
 };
 
 use common::{dicomweb, dimse, settings};
+use dicom_dictionary_std::uids;
 use dicomfs::Uploading;
 use dicomfs_core::{Backend, Upload, validate};
 use dicomfs_testkit::{Archive, contract::same_data_set, fixture, orthanc::Orthanc};
@@ -206,4 +207,71 @@ fn it_uploads_reach_orthanc_over_dicomweb() {
 #[test]
 fn it_uploads_reach_orthanc_over_dimse() {
     uploads(dimse, |s| dicomweb(s), same_data_set);
+}
+
+/// Uploads one instance in each transfer syntax through a mount of `store` and reads each back
+/// through the mount and through `other`. The file meta group can change only over DIMSE.
+fn keeps_syntaxes<B: Backend + Upload + 'static>(
+    store: fn(&Orthanc) -> Arc<B>,
+    other: fn(&Orthanc) -> Arc<dyn Backend>,
+    same: fn(&[u8], &[u8]) -> bool,
+) {
+    #[expect(deprecated, reason = "servers still store retired syntaxes")]
+    let syntaxes = [
+        uids::EXPLICIT_VR_LITTLE_ENDIAN,
+        uids::IMPLICIT_VR_LITTLE_ENDIAN,
+        uids::EXPLICIT_VR_BIG_ENDIAN,
+    ];
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let server = rt.block_on(Orthanc::start(&[]));
+    let b = store(&server);
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point");
+    let spool = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("spool");
+    let upload = Uploading {
+        to: b.clone(),
+        spool: spool.path().join("spool"),
+        max_bytes: 1 << 30,
+        concurrency: 2,
+        verify: true,
+    };
+    let mount = dicomfs::mount(
+        b.clone(),
+        dir.path(),
+        settings(Some(upload)),
+        rt.handle().clone(),
+    )
+    .expect("mount");
+    let base = fixture::standard().remove(0);
+    for (i, ts) in syntaxes.iter().enumerate() {
+        let file = fixture::recoded(&base, &format!("2.25.4000.{i}"), ts);
+        let key = validate(Cursor::new(&file), u64::MAX)
+            .expect("a valid file")
+            .key;
+        let from = spool.path().join(format!("{i}.dcm"));
+        fs::write(&from, &file).expect("source file");
+        assert!(cp(&from, &dir.path().join("upload/")), "{ts}: stored");
+        let up = fs::read(dir.path().join(format!("upload/{i}.dcm"))).expect("read upload/");
+        assert!(same(&up, &file), "{ts}: through upload/");
+        let path = format!("studies/{}/{}/{}.dcm", key.study, key.series, key.instance);
+        let down = fs::read(dir.path().join(path)).expect("read studies/");
+        assert!(same(&down, &file), "{ts}: through studies/");
+        let mut fetched = Vec::new();
+        rt.block_on(other(&server).fetch(&key, &mut fetched))
+            .expect("the other backend reads the instance");
+        assert!(
+            same_data_set(&fetched, &file),
+            "{ts}: through the other backend"
+        );
+    }
+    mount.unmount().expect("unmount");
+}
+
+#[test]
+fn it_uploads_keep_the_transfer_syntax_over_dicomweb() {
+    keeps_syntaxes(dicomweb, |s| dimse(s), |a, b| a == b);
+}
+
+#[test]
+fn it_uploads_keep_the_transfer_syntax_over_dimse() {
+    keeps_syntaxes(dimse, |s| dicomweb(s), same_data_set);
 }

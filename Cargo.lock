@@ -593,6 +593,7 @@ name = "dicomfs"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dicom-dictionary-std",
  "dicomfs-cache",
  "dicomfs-core",
  "dicomfs-dicomweb",

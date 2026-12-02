@@ -3,9 +3,11 @@
 //! The suite panics on the first violation. Records are compared after sorting by UID,
 //! because servers return them in any order.
 
+use std::io::Cursor;
+
 use dicomfs_core::{
     Backend, BackendError, DateRange, Field, InstanceKey, Patient, PatientKey, PatientQuery,
-    StudyQuery, Uid,
+    StudyQuery, Uid, identify,
 };
 use jiff::civil::date;
 
@@ -213,20 +215,15 @@ async fn fetch(b: &dyn Backend, a: &Archive, fidelity: Fidelity) {
     );
 }
 
-/// Whether two Part 10 files hold the same data set in the same transfer syntax for the
-/// same instance. Other file meta attributes can differ.
+/// Whether two Part 10 files hold byte-identical data sets in the same transfer syntax for the
+/// same instance. The file meta groups can differ, because DIMSE does not carry them.
 pub fn same_data_set(a: &[u8], b: &[u8]) -> bool {
-    let open = |bytes: &[u8]| {
-        dicom_object::OpenFileOptions::new()
-            .from_reader(bytes.get(128..).unwrap_or_default())
-            .ok()
-    };
-    let (Some(a), Some(b)) = (open(a), open(b)) else {
-        return false;
-    };
-    a.meta().transfer_syntax() == b.meta().transfer_syntax()
-        && a.meta().media_storage_sop_instance_uid() == b.meta().media_storage_sop_instance_uid()
-        && a.into_inner() == b.into_inner()
+    fn data(f: &[u8]) -> Option<(Uid, InstanceKey, &[u8])> {
+        let item = identify(Cursor::new(f), u64::MAX).ok()?;
+        let at = usize::try_from(item.data_offset).ok()?;
+        Some((item.syntax, item.key, f.get(at..)?))
+    }
+    matches!((data(a), data(b)), (Some(x), Some(y)) if x == y)
 }
 
 fn fixture_uids(ns: &[u32]) -> Vec<String> {
@@ -270,5 +267,19 @@ mod tests {
         assert!(same_data_set(&x, &other_implementation));
         let other_syntax = rewritten(&x, |m| m.transfer_syntax = "1.2.840.10008.1.2\0".into());
         assert!(!same_data_set(&x, &other_syntax));
+    }
+
+    #[test]
+    fn data_set_comparison_compares_bytes() {
+        let a = Archive::standard();
+        let x = a.content(&a.keys()[0]).expect("content");
+        let number = [0x20, 0x00, 0x13, 0x00, b'I', b'S', 2, 0, b'1', b' '];
+        let at = x
+            .windows(number.len())
+            .position(|w| w == number)
+            .expect("instance number 1");
+        let mut padded = x.to_vec();
+        padded[at + number.len() - 1] = 0;
+        assert!(!same_data_set(&x, &padded), "a changed padding byte");
     }
 }

@@ -363,3 +363,22 @@ pub fn noise(prefix: &str, n: u32, frames: u32) -> Vec<u8> {
     f.write_all(&mut out).expect("writing to memory succeeds");
     out
 }
+
+/// `file` with SOP Instance UID `instance`, written again in transfer syntax `syntax`.
+pub fn recoded(file: &[u8], instance: &str, syntax: &str) -> Vec<u8> {
+    let mut f = dicom_object::OpenFileOptions::new()
+        .from_reader(&file[128..])
+        .expect("a fixture file");
+    f.put(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(instance),
+    ));
+    f.update_meta(|m| {
+        m.media_storage_sop_instance_uid = instance.into();
+        m.transfer_syntax = syntax.into();
+    });
+    let mut out = Vec::new();
+    f.write_all(&mut out).expect("writing to memory succeeds");
+    out
+}

@@ -136,6 +136,9 @@ cp scan/*.dcm ~/pacs/upload/batch1/
 - Before it sends anything, dicomfs reads the identity of the file: its file meta group, and its Study, Series and SOP Instance UIDs.
   A file without a valid identity fails with `EINVAL` and is never sent: a file that is not DICOM, and an empty file, also one that was never written.
   By default, dicomfs does not check the rest of the file, and the server decides about it.
+  dicomfs cannot read a data set in Deflated Explicit VR Little Endian, so such a file also fails with `EINVAL`.
+- The server receives the data set byte for byte in its own transfer syntax.
+  Over DICOMweb it also receives the file meta group; DIMSE does not carry the file meta group, so the server writes its own.
 - With `--verify-dcm-upload`, dicomfs also checks that the whole file is complete Part 10 DICOM, and refuses other files with `EINVAL` before it sends anything.
 - After a successful store, the file stays in `upload/`.
   dicomfs keeps only its path and the UIDs of the instance; a read of the file fetches the instance from the server.
