@@ -30,6 +30,7 @@ fn tree_full(limit: usize, tz: TimeZone, yaml: Option<Yaml>) -> (Arc<FakeBackend
         tz,
         mounted: mounted(),
         yaml,
+        upload: false,
     };
     (fake.clone(), Tree::new(fake, opts))
 }
@@ -167,7 +168,7 @@ async fn patient_view_reaches_instances() {
         issuer: None,
     });
     assert_eq!(report.node, Node::Instance(anchor, key.clone()));
-    assert_eq!(report.node.content(), Some(Content::Instance(key)));
+    assert_eq!(t.file(&report.node), Some(Content::Instance(key)));
 }
 
 #[tokio::test]
@@ -218,8 +219,8 @@ async fn truncated_listings_show_an_empty_marker() {
     let marker = resolve(&t, &["patients", TRUNCATED]).await;
     assert_eq!(marker.node, Node::Truncated(Box::new(Node::Patients)));
     assert_eq!((marker.attr.kind, marker.attr.size), (Kind::File, Some(0)));
-    assert_eq!(marker.node.content(), Some(Content::Empty));
-    assert_eq!(marker.node.parent(), Some(Node::Patients));
+    assert_eq!(t.file(&marker.node), Some(Content::Empty));
+    assert_eq!(t.parent(&marker.node), Some(Node::Patients));
 
     let (_, full) = tree();
     let all = full.children(&Node::Patients).await.expect("backend");
@@ -335,13 +336,13 @@ async fn every_entry_resolves_to_itself() {
         let (mut seen, mut described) = (0, 0);
         while let Some(dir) = pending.pop() {
             for e in t.children(&dir).await.expect("backend") {
-                assert_eq!(e.node.parent(), Some(dir.clone()), "{}", e.name);
+                assert_eq!(t.parent(&e.node), Some(dir.clone()), "{}", e.name);
                 assert_eq!(
                     t.lookup(&dir, &e.name).await.expect("backend"),
                     Some(e.clone())
                 );
                 assert_eq!(t.attr(&e.node).await.expect("backend"), Some(e.attr));
-                assert_eq!(e.node.content().is_some(), e.attr.kind == Kind::File);
+                assert_eq!(t.file(&e.node).is_some(), e.attr.kind == Kind::File);
                 if e.attr.kind == Kind::Dir {
                     pending.push(e.node);
                 } else if matches!(e.node, Node::Yaml(_)) {
@@ -391,7 +392,7 @@ async fn unknown_and_vanished_nodes_are_absent() {
 
 async fn read(t: &Tree, e: &Entry) -> String {
     let mut out = Vec::new();
-    let c = e.node.content().expect("a file");
+    let c = t.file(&e.node).expect("a file");
     let n = t.content(&c, &mut out).await.expect("backend");
     assert_eq!(n, out.len() as u64);
     String::from_utf8(out).expect("UTF-8")
@@ -472,7 +473,7 @@ async fn yaml_of_a_vanished_series_is_not_found() {
             }
         }
     });
-    let c = e.node.content().expect("a file");
+    let c = t.file(&e.node).expect("a file");
     let err = t.content(&c, &mut Vec::new()).await.expect_err("gone");
     assert!(matches!(err, dicomfs_core::BackendError::NotFound), "{err}");
 }
@@ -583,5 +584,5 @@ async fn a_query_listing_stops_at_the_limit() {
     assert_eq!(listing.len(), 2);
     assert_eq!(listing[1].name, TRUNCATED);
     let marker = resolve(&t, &["query", "Modality=CT", TRUNCATED]).await;
-    assert_eq!(marker.node.parent(), Some(dir.node));
+    assert_eq!(t.parent(&marker.node), Some(dir.node));
 }

@@ -33,6 +33,7 @@ struct Mounted {
     rt: tokio::runtime::Runtime,
     dir: TempDir,
     yaml: Option<Yaml>,
+    upload: bool,
 }
 
 /// Mounts with listings that expire at once, so that the backend sees every listing request
@@ -72,6 +73,7 @@ fn mounted_on(limit: usize, cache: Policy, disk: Option<DiskOptions>) -> Option<
         rt,
         dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("mount point"),
         yaml: None,
+        upload: false,
     };
     m.start(limit, cache, disk);
     Some(m)
@@ -90,6 +92,7 @@ impl Mounted {
                 tz: TimeZone::UTC,
                 mounted: SystemTime::now(),
                 yaml: self.yaml,
+                upload: self.upload,
             },
             kernel_ttl: Duration::from_secs(1),
             max_idle: 1000,
@@ -268,6 +271,7 @@ fn calls(b: &FakeBackend) -> usize {
         Op::Series,
         Op::Instances,
         Op::Fetch,
+        Op::Store,
     ]
     .into_iter()
     .map(|op| b.calls(op))
@@ -591,4 +595,116 @@ fn query_names_list_the_matching_studies() {
         errno(fs::create_dir(m.path("query/new"))),
         Some(Errno::EROFS)
     );
+}
+
+/// Mounts with `upload/` shown.
+fn uploading() -> Option<Mounted> {
+    let mut m = mounted(100)?;
+    m.upload = true;
+    m.start(100, Policy::default(), None);
+    Some(m)
+}
+
+fn mode(p: &Path) -> u32 {
+    fs::metadata(p).expect("stat").permissions().mode() & 0o7777
+}
+
+#[test]
+fn upload_is_shown_only_with_the_flag() {
+    let Some(mut m) = mounted(100) else { return };
+    assert!(!names(&m.path("")).contains(&"upload".to_owned()));
+    assert_eq!(errno(fs::metadata(m.path("upload"))), Some(Errno::ENOENT));
+
+    m.upload = true;
+    m.start(100, Policy::default(), None);
+    assert_eq!(
+        names(&m.path("")),
+        ["dates", "patients", "query", "studies", "upload"]
+    );
+    assert_eq!(mode(&m.path("upload")), 0o700);
+    assert_eq!(mode(&m.path("studies")), 0o500);
+    assert_eq!(mode(&m.file(&first_key())), 0o400);
+}
+
+#[test]
+fn directories_in_upload_change_only_the_namespace() {
+    let Some(m) = uploading() else { return };
+    let before = calls(&m.backend);
+    fs::create_dir_all(m.path("upload/a/b/c")).expect("mkdir -p");
+    assert_eq!(names(&m.path("upload/a/b")), ["c"]);
+    assert_eq!(mode(&m.path("upload/a/b/c")), 0o700);
+    assert_eq!(
+        errno(fs::create_dir(m.path("upload/a"))),
+        Some(Errno::EEXIST)
+    );
+
+    let ino = fs::metadata(m.path("upload/a")).expect("stat").ino();
+    fs::rename(m.path("upload/a"), m.path("upload/x")).expect("mv");
+    assert_eq!(names(&m.path("upload")), ["x"]);
+    assert_eq!(fs::metadata(m.path("upload/x")).expect("stat").ino(), ino);
+    assert_eq!(names(&m.path("upload/x/b")), ["c"]);
+    fs::rename(m.path("upload/x/b/c"), m.path("upload/c")).expect("mv up");
+    assert_eq!(names(&m.path("upload")), ["c", "x"]);
+
+    assert_eq!(
+        errno(fs::remove_dir(m.path("upload/x"))),
+        Some(Errno::ENOTEMPTY)
+    );
+    assert_eq!(
+        errno(fs::remove_file(m.path("upload/c"))),
+        Some(Errno::EISDIR)
+    );
+    fs::remove_dir_all(m.path("upload/x")).expect("rm -r");
+    fs::remove_dir(m.path("upload/c")).expect("rmdir");
+    assert_eq!(errno(fs::metadata(m.path("upload/c"))), Some(Errno::ENOENT));
+    fs::create_dir(m.path("upload/c")).expect("the name again");
+    assert!(fs::metadata(m.path("upload/c")).expect("stat").is_dir());
+    fs::remove_dir(m.path("upload/c")).expect("rmdir");
+    assert_eq!(names(&m.path("upload")), Vec::<String>::new());
+    assert_eq!(calls(&m.backend), before, "a change reached the backend");
+}
+
+#[test]
+fn rename_flags_in_upload() {
+    use nix::fcntl::{RenameFlags, renameat2};
+    let Some(m) = uploading() else { return };
+    fs::create_dir(m.path("upload/a")).expect("mkdir");
+    fs::create_dir(m.path("upload/b")).expect("mkdir");
+    let dir = fs::File::open(m.path("upload")).expect("open upload/");
+    let mv = |from: &str, to: &str, flags| renameat2(&dir, from, &dir, to, flags);
+    assert_eq!(
+        mv("a", "b", RenameFlags::RENAME_NOREPLACE),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        mv("a", "b", RenameFlags::RENAME_EXCHANGE),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(mv("a", "c", RenameFlags::RENAME_NOREPLACE), Ok(()));
+    assert_eq!(names(&m.path("upload")), ["b", "c"]);
+}
+
+#[test]
+fn every_change_outside_upload_is_refused() {
+    let Some(m) = uploading() else { return };
+    let root = nix::unistd::getuid().is_root();
+    let (denied, cross) = if root {
+        (Errno::EROFS, Errno::EXDEV)
+    } else {
+        (Errno::EACCES, Errno::EACCES)
+    };
+    let existing = m.file(&first_key());
+    fs::create_dir(m.path("upload/a")).expect("mkdir");
+    assert_eq!(errno(fs::File::create(m.path("new"))), Some(denied));
+    assert_eq!(errno(fs::create_dir(m.path("studies/x"))), Some(denied));
+    assert_eq!(errno(fs::remove_file(&existing)), Some(denied));
+    assert_eq!(errno(fs::remove_dir(m.path("studies"))), Some(denied));
+    let rw = fs::OpenOptions::new().append(true).open(&existing);
+    assert_eq!(errno(rw), Some(denied));
+    let to_studies = fs::rename(m.path("upload/a"), m.path("studies/a"));
+    assert_eq!(errno(to_studies), Some(cross));
+    let from_studies = fs::rename(m.path("studies"), m.path("upload/s"));
+    assert_eq!(errno(from_studies), Some(cross));
+    assert_eq!(names(&m.path("upload")), ["a"]);
+    assert_eq!(m.backend.calls(Op::Store), 0);
 }

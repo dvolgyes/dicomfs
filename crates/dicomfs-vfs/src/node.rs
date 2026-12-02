@@ -3,6 +3,8 @@ use std::time::SystemTime;
 use dicomfs_core::{InstanceKey, PatientKey, Uid};
 use jiff::civil::Date;
 
+use crate::upload::Id;
+
 /// Where a study directory is attached. It also selects the naming style below it.
 ///
 /// One study appears in several views. Each position is a distinct node, because the
@@ -41,6 +43,8 @@ pub enum Node {
     Yaml(Box<Node>),
     /// The empty marker file in a listing that stopped at the limit.
     Truncated(Box<Node>),
+    /// An entry of `upload/`, or `upload/` itself with [`Id::ROOT`]. A rename keeps the node.
+    Upload(Id),
 }
 
 /// What reading a file node yields.
@@ -77,10 +81,12 @@ pub struct Entry {
 }
 
 impl Node {
-    /// The directory that lists this node; `None` for the root.
-    pub fn parent(&self) -> Option<Node> {
+    /// The directory that lists this node; `None` for the root and for the entries of
+    /// `upload/`, whose parent only the tree knows.
+    pub(crate) fn parent(&self) -> Option<Node> {
         Some(match self {
-            Node::Root => return None,
+            Node::Upload(id) if *id == Id::ROOT => Node::Root,
+            Node::Root | Node::Upload(_) => return None,
             Node::Patients | Node::Studies | Node::Dates | Node::Query => Node::Root,
             Node::Filter(_) => Node::Query,
             Node::Year(_) => Node::Dates,
@@ -101,8 +107,8 @@ impl Node {
         })
     }
 
-    /// The content of a file node; `None` for a directory.
-    pub fn content(&self) -> Option<Content> {
+    /// The content of a file node; `None` for a directory and for the entries of `upload/`.
+    pub(crate) fn content(&self) -> Option<Content> {
         match self {
             Node::Instance(_, k) => Some(Content::Instance(k.clone())),
             Node::Truncated(_) => Some(Content::Empty),

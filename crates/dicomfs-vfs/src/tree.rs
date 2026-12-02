@@ -1,4 +1,8 @@
-use std::{ops::RangeInclusive, sync::Arc, time::SystemTime};
+use std::{
+    ops::RangeInclusive,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::SystemTime,
+};
 
 use dicomfs_core::{
     Backend, BackendError, DateRange, Instance, Patient, PatientQuery, Series, Sink, Study,
@@ -12,6 +16,7 @@ use crate::{
     Anchor, Attr, Content, Entry, Kind, Node,
     filter::Filter,
     naming, time,
+    upload::{self, Id, Uploads},
     yaml::{self, Yaml},
 };
 
@@ -30,29 +35,154 @@ pub struct Options {
     pub mounted: SystemTime,
     /// The YAML view, if shown: `study.yaml`, `series.yaml` and one `.yaml` per instance.
     pub yaml: Option<Yaml>,
+    /// Whether `upload/` is shown. Only its entries can change.
+    pub upload: bool,
 }
 
-/// The directory tree over a backend. It holds no state between calls.
+/// The directory tree over a backend. Its only state is the `upload/` namespace, which
+/// clones share.
 #[derive(Debug, Clone)]
 pub struct Tree {
     backend: Arc<dyn Backend>,
     opts: Options,
+    uploads: Option<Arc<Mutex<Uploads>>>,
 }
 
 impl Tree {
     pub fn new(backend: Arc<dyn Backend>, opts: Options) -> Self {
-        Self { backend, opts }
+        let uploads = opts
+            .upload
+            .then(|| Arc::new(Mutex::new(Uploads::new(opts.mounted))));
+        Self {
+            backend,
+            opts,
+            uploads,
+        }
+    }
+
+    /// The directory that lists `node`; `None` for the root and for removed entries of
+    /// `upload/`.
+    pub fn parent(&self, node: &Node) -> Option<Node> {
+        match node {
+            Node::Upload(id) if *id != Id::ROOT => self.uploads()?.parent(*id).map(Node::Upload),
+            _ => node.parent(),
+        }
+    }
+
+    /// Whether a node is a directory or a file; `None` for a removed entry of `upload/`.
+    pub fn kind(&self, node: &Node) -> Option<Kind> {
+        match node {
+            Node::Upload(id) => self.uploads()?.get(*id).map(|e| upload_attr(e).kind),
+            n if n.content().is_some() => Some(Kind::File),
+            _ => Some(Kind::Dir),
+        }
+    }
+
+    /// What reading a file node yields: `None` for a directory, and for an entry of
+    /// `upload/` that holds no stored instance.
+    pub fn file(&self, node: &Node) -> Option<Content> {
+        match node {
+            Node::Upload(id) => match &self.uploads()?.get(*id)?.kind {
+                upload::Kind::File(f) => {
+                    f.stored.as_ref().map(|(k, _)| Content::Instance(k.clone()))
+                }
+                upload::Kind::Dir(_) => None,
+            },
+            n => n.content(),
+        }
+    }
+
+    /// Makes the directory `name` in `dir`.
+    pub fn mkdir(&self, dir: &Node, name: &str) -> Result<Entry, upload::Error> {
+        let dir = self.writable(dir)?;
+        let mut u = self.changes()?;
+        let id = u.mkdir(dir, name, SystemTime::now())?;
+        upload_entry(&u, id).ok_or(upload::Error::NotFound)
+    }
+
+    /// Removes the empty directory `name` from `dir`.
+    pub fn rmdir(&self, dir: &Node, name: &str) -> Result<(), upload::Error> {
+        let dir = self.writable(dir)?;
+        self.changes()?.rmdir(dir, name).map(drop)
+    }
+
+    /// Removes the file `name` from `dir`. The server keeps what was stored.
+    pub fn unlink(&self, dir: &Node, name: &str) -> Result<(), upload::Error> {
+        let dir = self.writable(dir)?;
+        self.changes()?.unlink(dir, name).map(drop)
+    }
+
+    /// Moves `name` in `dir` to `to_name` in `to`, as [`Uploads::rename`] does. A move between
+    /// `upload/` and another view fails with [`upload::Error::CrossView`], so that `mv`
+    /// copies, which stores.
+    pub fn rename(
+        &self,
+        dir: &Node,
+        name: &str,
+        to: &Node,
+        to_name: &str,
+        noreplace: bool,
+    ) -> Result<(), upload::Error> {
+        let (from, into) = match (self.writable(dir), self.writable(to)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => return Err(upload::Error::CrossView),
+            (Err(e), Err(_)) => return Err(e),
+        };
+        self.changes()?
+            .rename(from, name, into, to_name, noreplace)
+            .map(drop)
+    }
+
+    /// The `upload/` directory that `dir` is, or [`upload::Error::ReadOnly`] for any other
+    /// node. Every change goes through here.
+    fn writable(&self, dir: &Node) -> Result<Id, upload::Error> {
+        match dir {
+            Node::Upload(id) if self.uploads.is_some() => Ok(*id),
+            _ => Err(upload::Error::ReadOnly),
+        }
+    }
+
+    fn changes(&self) -> Result<MutexGuard<'_, Uploads>, upload::Error> {
+        self.uploads().ok_or(upload::Error::ReadOnly)
+    }
+
+    fn uploads(&self) -> Option<MutexGuard<'_, Uploads>> {
+        let m = self.uploads.as_ref()?;
+        Some(m.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn upload_children(&self, dir: Id) -> Vec<Entry> {
+        let Some(u) = self.uploads() else {
+            return Vec::new();
+        };
+        u.children(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(_, id)| upload_entry(&u, id))
+            .collect()
+    }
+
+    fn upload_lookup(&self, dir: Id, name: &str) -> Option<Entry> {
+        let u = self.uploads()?;
+        upload_entry(&u, u.lookup(dir, name).ok()?)
     }
 
     /// Entries of a directory, sorted by name. A file node has no entries.
     pub async fn children(&self, dir: &Node) -> Result<Vec<Entry>, BackendError> {
         let mut out = match dir {
-            Node::Root => vec![
-                self.fixed("dates", Node::Dates),
-                self.fixed("patients", Node::Patients),
-                self.fixed("query", Node::Query),
-                self.fixed("studies", Node::Studies),
-            ],
+            Node::Root => {
+                let mut out = vec![
+                    self.fixed("dates", Node::Dates),
+                    self.fixed("patients", Node::Patients),
+                    self.fixed("query", Node::Query),
+                    self.fixed("studies", Node::Studies),
+                ];
+                if self.uploads.is_some() {
+                    out.push(self.fixed("upload", Node::Upload(Id::ROOT)));
+                }
+                out
+            }
+            Node::Upload(id) => self.upload_children(*id),
             Node::Patients => {
                 let l = self
                     .backend
@@ -119,6 +249,9 @@ impl Tree {
     /// In `studies/` any study UID resolves, also one beyond the listing limit. In `query/`
     /// any valid filter name resolves, without a server call.
     pub async fn lookup(&self, dir: &Node, name: &str) -> Result<Option<Entry>, BackendError> {
+        if let Node::Upload(id) = dir {
+            return Ok(self.upload_lookup(*id, name));
+        }
         if *dir == Node::Query {
             return Ok(Filter::parse(name).map(|_| self.fixed(name, Node::Filter(name.into()))));
         }
@@ -185,6 +318,7 @@ impl Tree {
         match node {
             Node::Root => Ok(Some(dir_attr(self.opts.mounted))),
             Node::Filter(f) => Ok(Filter::parse(f).map(|_| dir_attr(self.opts.mounted))),
+            Node::Upload(id) => Ok(self.uploads().and_then(|u| u.get(*id).map(upload_attr))),
             Node::Study(Anchor::Uid, uid) => Ok(self
                 .study(uid)
                 .await?
@@ -446,6 +580,28 @@ fn yaml_entry(name: String, node: Node, time: SystemTime) -> Entry {
             kind: Kind::File,
             size: None,
             time,
+        },
+    }
+}
+
+/// The entry of `upload/` with `id`; `None` once removed.
+fn upload_entry(u: &Uploads, id: Id) -> Option<Entry> {
+    let e = u.get(id)?;
+    Some(Entry {
+        name: e.name.clone(),
+        node: Node::Upload(id),
+        attr: upload_attr(e),
+    })
+}
+
+/// A file entry is timed at its last store, and before that at its creation.
+fn upload_attr(e: &upload::Entry) -> Attr {
+    match &e.kind {
+        upload::Kind::Dir(_) => dir_attr(e.time),
+        upload::Kind::File(f) => Attr {
+            kind: Kind::File,
+            size: None,
+            time: f.stored.as_ref().map_or(e.time, |(_, t)| *t),
         },
     }
 }

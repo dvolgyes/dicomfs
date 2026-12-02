@@ -33,6 +33,10 @@ pub enum Error {
     NotEmpty,
     #[error("invalid name or move")]
     Invalid,
+    #[error("outside upload/")]
+    ReadOnly,
+    #[error("move between upload/ and another view")]
+    CrossView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

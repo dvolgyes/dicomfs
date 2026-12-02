@@ -12,11 +12,17 @@
 //! the listing and attributes the backend gave within the kernel TTL, so `ls -l` costs one
 //! backend listing per directory. `opendir` always asks the tree, so listing freshness stays
 //! with the layers below.
+//!
+//! Only the entries of `upload/` change, and only through this mount; they are writable by
+//! the owner (0700 and 0600). They have validity 0 and are never remembered, so a change
+//! shows at once. Every change elsewhere fails with `EROFS`, and a move between `upload/`
+//! and another view with `EXDEV`.
 
 use std::{
     collections::HashMap,
     ffi::OsStr,
     io,
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
@@ -25,13 +31,13 @@ use dicomfs_core::BackendError;
 use dicomfs_vfs::{Attr, Entry, Kind, Node, Tree};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
-    KernelConfig, LockOwner, Notifier, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+    KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr,
+    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 use tokio::runtime::Handle;
 
 use crate::{
-    errno::errno,
+    errno::{errno, refused},
     inodes::{Inodes, ROOT, Seen},
 };
 
@@ -131,12 +137,42 @@ impl Fs {
 
     /// The snapshot behind a directory handle and the inode of the directory's parent.
     fn snapshot(&self, ino: INodeNo, fh: FileHandle) -> Option<(Listing, u64)> {
-        let mut st = self.shared.state();
-        let State { inodes, dirs, .. } = &mut *st;
-        let list = dirs.open.get(&fh.0)?.clone();
-        let up = inodes.node(ino.0)?.parent().map_or(ROOT, |p| inodes.ino(p));
+        let (list, node) = {
+            let st = self.shared.state();
+            (
+                st.dirs.open.get(&fh.0)?.clone(),
+                st.inodes.node(ino.0)?.clone(),
+            )
+        };
+        let up = self.shared.tree.parent(&node);
+        let up = up.map_or(ROOT, |p| self.shared.state().inodes.ino(p));
         Some((list, up))
     }
+
+    /// The directory of `ino` and `name` as text, for a change in that directory.
+    fn place<'a>(&self, ino: INodeNo, name: &'a OsStr) -> Result<(Node, &'a str), Errno> {
+        let dir = self.node(ino).ok_or(Errno::ENOENT)?;
+        match name.to_str() {
+            Some(n) => Ok((dir, n)),
+            None if volatile(&dir) => Err(Errno::EINVAL),
+            None => Err(Errno::EROFS),
+        }
+    }
+
+    /// Refuses a kind of node that `upload/` does not hold.
+    fn foreign(&self, parent: INodeNo, reply: ReplyEntry) {
+        match self.node(parent) {
+            Some(dir) if volatile(&dir) => reply.error(Errno::EPERM),
+            Some(_) => reply.error(Errno::EROFS),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+}
+
+/// Whether a node can change through this mount: `upload/` and its entries. The adapter
+/// never remembers their attributes or listings.
+fn volatile(n: &Node) -> bool {
+    matches!(n, Node::Upload(_))
 }
 
 impl Shared {
@@ -150,6 +186,13 @@ impl Shared {
         let now = Instant::now();
         let (a, left, size) = {
             let mut st = self.state();
+            if st.inodes.node(ino).is_some_and(volatile) {
+                return Answer {
+                    attr_ttl: Duration::ZERO,
+                    entry_ttl: Duration::ZERO,
+                    attr: self.file_attr(ino, a, st.inodes.size(ino), true),
+                };
+            }
             st.inodes.set_attr(ino, a, at);
             let (a, at) = st
                 .inodes
@@ -166,14 +209,16 @@ impl Shared {
         Answer {
             attr_ttl,
             entry_ttl: left,
-            attr: self.file_attr(ino, &a, size),
+            attr: self.file_attr(ino, &a, size, false),
         }
     }
 
-    fn file_attr(&self, ino: u64, a: &Attr, size: Option<u64>) -> FileAttr {
-        let (kind, perm, nlink) = match a.kind {
-            Kind::Dir => (FileType::Directory, 0o500, 2),
-            Kind::File => (FileType::RegularFile, 0o400, 1),
+    fn file_attr(&self, ino: u64, a: &Attr, size: Option<u64>, writable: bool) -> FileAttr {
+        let (kind, perm, nlink) = match (a.kind, writable) {
+            (Kind::Dir, false) => (FileType::Directory, 0o500, 2),
+            (Kind::Dir, true) => (FileType::Directory, 0o700, 2),
+            (Kind::File, false) => (FileType::RegularFile, 0o400, 1),
+            (Kind::File, true) => (FileType::RegularFile, 0o600, 1),
         };
         let size = size.unwrap_or(0);
         FileAttr {
@@ -306,15 +351,23 @@ impl Filesystem for Fs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
         let Some(node) = self.node(ino) else {
             return reply.error(Errno::ENOENT);
         };
-        let Some(content) = node.content() else {
-            return reply.error(Errno::EISDIR);
+        if flags.acc_mode() != OpenAccMode::O_RDONLY && !volatile(&node) {
+            return reply.error(Errno::EROFS);
+        }
+        match self.shared.tree.kind(&node) {
+            Some(Kind::File) => {}
+            Some(Kind::Dir) => return reply.error(Errno::EISDIR),
+            None => return reply.error(Errno::ENOENT),
+        }
+        let Some(content) = self.shared.tree.file(&node) else {
+            return reply.error(Errno::ENOENT);
         };
         let s = Arc::clone(&self.shared);
         self.spawn(async move {
@@ -376,8 +429,10 @@ impl Filesystem for Fs {
         let Some(node) = self.node(ino) else {
             return reply.error(Errno::ENOENT);
         };
-        if node.content().is_some() {
-            return reply.error(Errno::ENOTDIR);
+        match self.shared.tree.kind(&node) {
+            Some(Kind::Dir) => {}
+            Some(Kind::File) => return reply.error(Errno::ENOTDIR),
+            None => return reply.error(Errno::ENOENT),
         }
         let s = Arc::clone(&self.shared);
         self.spawn(async move {
@@ -389,7 +444,9 @@ impl Filesystem for Fs {
                     };
                     let fh = {
                         let mut st = s.state();
-                        st.inodes.set_listing(ino.0, list.clone());
+                        if !volatile(&node) {
+                            st.inodes.set_listing(ino.0, list.clone());
+                        }
                         st.dirs.insert(list)
                     };
                     reply.opened(FileHandle(fh), FopenFlags::empty());
@@ -450,7 +507,7 @@ impl Filesystem for Fs {
             let full = match i {
                 0 | 1 => {
                     let (n, name) = if i == 0 { (ino.0, ".") } else { (up, "..") };
-                    let attr = self.shared.file_attr(n, &dir, None);
+                    let attr = self.shared.file_attr(n, &dir, None, false);
                     reply.add(INodeNo(n), off, name, &Duration::ZERO, &attr, Generation(0))
                 }
                 _ => {
@@ -488,5 +545,108 @@ impl Filesystem for Fs {
     ) {
         self.shared.state().dirs.open.remove(&fh.0);
         reply.ok();
+    }
+
+    fn mkdir(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        match self.place(parent, name) {
+            Ok((dir, name)) => match self.shared.tree.mkdir(&dir, name) {
+                Ok(e) => self.shared.entry(&e, Instant::now(), reply),
+                Err(e) => reply.error(refused(e)),
+            },
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let done = self
+            .place(parent, name)
+            .and_then(|(dir, name)| self.shared.tree.rmdir(&dir, name).map_err(refused));
+        empty(done, reply);
+    }
+
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let done = self
+            .place(parent, name)
+            .and_then(|(dir, name)| self.shared.tree.unlink(&dir, name).map_err(refused));
+        empty(done, reply);
+    }
+
+    /// Moves an entry within `upload/`. `RENAME_NOREPLACE` keeps an existing target; any
+    /// other flag fails with `EINVAL`.
+    fn rename(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
+            return reply.error(Errno::EINVAL);
+        }
+        let noreplace = flags.contains(RenameFlags::RENAME_NOREPLACE);
+        let done = self.place(parent, name).and_then(|(dir, name)| {
+            let (to, to_name) = self.place(newparent, newname)?;
+            let t = &self.shared.tree;
+            t.rename(&dir, name, &to, to_name, noreplace)
+                .map_err(refused)
+        });
+        empty(done, reply);
+    }
+
+    fn mknod(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _rdev: u32,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        self.foreign(parent, reply);
+    }
+
+    fn symlink(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        _link_name: &OsStr,
+        _target: &Path,
+        _owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        self.foreign(parent, reply);
+    }
+
+    fn link(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        newparent: INodeNo,
+        _newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        self.foreign(newparent, reply);
+    }
+}
+
+fn empty(done: Result<(), Errno>, reply: ReplyEmpty) {
+    match done {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(e),
     }
 }

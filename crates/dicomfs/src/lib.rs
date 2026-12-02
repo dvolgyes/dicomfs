@@ -1,4 +1,4 @@
-//! dicomfs: a read-only FUSE view of a DICOM archive.
+//! dicomfs: a FUSE view of a DICOM archive, read-only except for `upload/`.
 
 mod errno;
 mod fs;

@@ -24,7 +24,7 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Mounts the archive read-only until SIGINT or SIGTERM.
+    /// Mounts the archive until SIGINT or SIGTERM, read-only unless `--upload` is given.
     Mount(Box<MountArgs>),
     /// Manages the disk cache.
     #[command(subcommand)]
@@ -60,6 +60,10 @@ pub(crate) struct MountArgs {
     /// Most inode numbers kept for nodes the kernel holds no reference to.
     #[arg(long, default_value_t = 100_000)]
     pub(crate) max_idle_inodes: usize,
+    /// Shows `upload/`: files written there are stored on the server. Without it the mount is
+    /// read-only.
+    #[arg(long)]
+    pub(crate) upload: bool,
     #[command(flatten)]
     pub(crate) server: ServerArgs,
     #[command(flatten)]
@@ -358,6 +362,12 @@ mod tests {
             panic!("a mount command");
         };
         *m
+    }
+
+    #[test]
+    fn the_mount_is_read_only_unless_upload_is_given() {
+        assert!(!mount(&[]).upload);
+        assert!(mount(&["--upload"]).upload);
     }
 
     #[test]

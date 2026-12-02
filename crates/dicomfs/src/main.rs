@@ -52,6 +52,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             tz: args.timezone.clone().unwrap_or_else(TimeZone::system),
             mounted: SystemTime::now(),
             yaml: args.yaml.view(),
+            upload: args.upload,
         },
         kernel_ttl: args.kernel_ttl,
         max_idle: args.max_idle_inodes,

@@ -48,6 +48,7 @@ fn serves(rt: &tokio::runtime::Runtime, backend: Arc<dyn Backend>, same: fn(&[u8
             tz: TimeZone::UTC,
             mounted: SystemTime::now(),
             yaml: None,
+            upload: false,
         },
         kernel_ttl: Duration::from_secs(1),
         max_idle: 1000,

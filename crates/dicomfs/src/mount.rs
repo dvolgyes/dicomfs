@@ -39,8 +39,8 @@ pub struct Mount {
     ended: Option<oneshot::Receiver<()>>,
 }
 
-/// Mounts the tree over `backend` read-only at `at`, with a memory cache and an optional disk
-/// cache between them.
+/// Mounts the tree over `backend` at `at`, with a memory cache and an optional disk
+/// cache between them. The kernel refuses every change unless `upload/` is shown.
 /// Backend calls run on `rt`.
 ///
 /// Fails when the kernel does not support parallel directory operations, because without them
@@ -73,10 +73,10 @@ pub fn mount(
         cached = cached.with_disk(d);
     }
     let cached = Arc::new(cached);
+    let upload = settings.tree.upload;
     let fs = Fs::new(Tree::new(cached, settings.tree), setup);
     let mut config = Config::default();
     config.mount_options = vec![
-        MountOption::RO,
         MountOption::FSName("dicomfs".into()),
         MountOption::Subtype("dicomfs".into()),
         MountOption::DefaultPermissions,
@@ -84,6 +84,9 @@ pub fn mount(
         MountOption::NoSuid,
         MountOption::NoExec,
     ];
+    if !upload {
+        config.mount_options.push(MountOption::RO);
+    }
     config.n_threads = Some(1);
     let mut session = Session::new(fs, at, &config)?;
     let _ = notifier.set(session.notifier());
