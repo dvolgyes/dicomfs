@@ -185,7 +185,9 @@ Other operations in `upload/` can fail with `EXDEV` (a rename to or from another
 Changes outside `upload/` fail with `EROFS`.
 
 The content of open files is in the spool directory, `$XDG_RUNTIME_DIR/dicomfs` by default, which is a RAM disk on most systems.
-Each open file can use up to `--upload-max-bytes` of it.
+Each open file can use up to `--upload-max-bytes` of it, by default almost 4 GiB of RAM.
+When the spool is full, a `write` fails with `ENOSPC`; give a smaller `--upload-max-bytes`, or a spool on a disk, if RAM is short.
+The store reads the spool in small pieces, so dicomfs itself uses no more memory for large files.
 The design and its residual risks are in [docs/design/upload.md](docs/design/upload.md).
 
 ## Cache and staleness
@@ -263,7 +265,7 @@ It is off by default.
 | `--yaml-max-inline SIZE` | 64MiB | Largest binary value written as base64 |
 | `--upload` | off | Shows `upload/`; without it the mount is read-only |
 | `--upload-spool DIR` | `$XDG_RUNTIME_DIR/dicomfs` | Directory of the content of open files in `upload/` (mode 0700) |
-| `--upload-max-bytes SIZE` | 1GiB | Largest file accepted in `upload/` |
+| `--upload-max-bytes SIZE` | 4294967295 | Largest file accepted in `upload/`, at most 4 GiB less 1 byte (the limit of the 32-bit DICOM length fields) |
 | `--upload-concurrency N` | 4 | Most files stored at a time |
 | `--verify-dcm-upload` | off | Checks that each file is complete Part 10 DICOM before it is sent |
 

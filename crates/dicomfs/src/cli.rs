@@ -164,8 +164,14 @@ pub(crate) struct UploadArgs {
     /// `$XDG_RUNTIME_DIR/dicomfs`].
     #[arg(long = "upload-spool", requires = "upload")]
     spool: Option<PathBuf>,
-    /// Largest file accepted in `upload/`; each open file can use this much of the spool.
-    #[arg(long = "upload-max-bytes", default_value = "1GiB", value_parser = bytes, requires = "upload")]
+    /// Largest file accepted in `upload/`, at most 4294967295 (4 GiB less 1 byte), the limit of
+    /// the 32-bit DICOM length fields; each open file can use this much of the spool.
+    #[arg(
+        long = "upload-max-bytes",
+        default_value_t = u32::MAX.into(),
+        value_parser = upload_bytes,
+        requires = "upload"
+    )]
     max_bytes: u64,
     /// Most files stored at a time.
     #[arg(
@@ -372,6 +378,14 @@ fn bytes(s: &str) -> Result<u64, String> {
     n.checked_mul(1 << shift).ok_or_else(err)
 }
 
+fn upload_bytes(s: &str) -> Result<u64, String> {
+    let n = bytes(s)?;
+    if n > u32::MAX.into() {
+        return Err(format!("at most 4294967295 (4 GiB less 1 byte): {s}"));
+    }
+    Ok(n)
+}
+
 fn years(s: &str) -> Result<RangeInclusive<i16>, String> {
     let err = || format!("expected FIRST..=LAST with FIRST <= LAST, such as 1990..=2026: {s}");
     let (a, b) = s.split_once("..=").ok_or_else(err)?;
@@ -464,6 +478,28 @@ mod tests {
     }
 
     #[test]
+    fn the_upload_limit_is_at_most_4_gib_less_1_byte() {
+        let max = |v: &str| {
+            Cli::try_parse_from([
+                "dicomfs",
+                "mount",
+                "/m",
+                "--upload",
+                &format!("--upload-max-bytes={v}"),
+            ])
+        };
+        for (ok, bytes) in [("4294967295", u32::MAX.into()), ("1GiB", 1 << 30)] {
+            let Some(Command::Mount(m)) = max(ok).expect("parses").command else {
+                panic!("a mount command");
+            };
+            assert_eq!(m.uploading.max_bytes, bytes, "{ok}");
+        }
+        for bad in ["4GiB", "4294967296", "1TiB"] {
+            assert!(max(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn upload_flags_need_upload() {
         for flag in [
             "--upload-spool=/s",
@@ -495,7 +531,7 @@ mod tests {
         let u = mount(&["--upload"]).uploading;
         let defaults = u.uploading(Arc::clone(&to), run.clone()).expect("spool");
         assert_eq!(defaults.spool, Path::new("/run/user/7/dicomfs"));
-        assert_eq!(defaults.max_bytes, 1 << 30);
+        assert_eq!(defaults.max_bytes, (4 << 30) - 1);
         assert_eq!(defaults.concurrency, 4);
         assert!(!defaults.verify, "the server decides by default");
         assert!(u.uploading(Arc::clone(&to), None).is_err());

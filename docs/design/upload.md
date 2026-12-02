@@ -25,7 +25,7 @@ These decisions come from the user (2026-12-02):
    dicomfs never deletes or renames anything on the server.
 6. A new write to a stored path stores again.
    Success maps the path to the new instance, and failure removes the entry.
-7. Open files keep their content in a spool in RAM (`$XDG_RUNTIME_DIR/dicomfs`), with a limit of 1 GiB for each file.
+7. Open files keep their content in a spool in RAM (`$XDG_RUNTIME_DIR/dicomfs`), with a limit of 4 GiB less 1 byte for each file, the limit of the 32-bit DICOM length fields.
 8. A file without an identity, such as an empty file or a file that is not DICOM, is not a valid upload.
    dicomfs never sends it, its close fails, and it does not stay in `upload/`.
 9. Full local verification of the file is optional, with `--verify-dcm-upload`.
