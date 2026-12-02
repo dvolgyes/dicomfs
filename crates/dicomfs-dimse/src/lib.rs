@@ -1,16 +1,22 @@
 //! DIMSE (C-FIND, C-GET, C-STORE) backend for dicomfs.
 //!
-//! Each operation uses its own association with the Study Root information model. A
-//! retrieve is a C-GET: the server sends the instance as a C-STORE sub-operation on the same
-//! association, so dicomfs needs no listening port. A store is a C-STORE on an association of
-//! its own. The connection is not encrypted, and the only identity is the AE title: use DIMSE
-//! on trusted networks only. Errors and logs carry no patient data and no PDU content.
+//! Queries use the Study Root information model. A retrieve is a C-GET: the server sends the
+//! instance as a C-STORE sub-operation on the same association, so dicomfs needs no listening
+//! port. An association that completes its operation is kept for a short time and carries the
+//! next operation with the same presentation contexts (see [`KEEP`]). A C-FIND or C-GET that
+//! fails on such an association runs once more on a new one, unless it timed out or already
+//! wrote data; a C-STORE never runs twice, because its file is read only once. The connection
+//! is not encrypted, and the only identity is the AE title: use DIMSE on trusted networks
+//! only. Errors and logs carry no patient data and no PDU content.
 
 mod classes;
 mod find;
 mod get;
+mod pool;
 mod store;
 mod wire;
+
+pub use pool::KEEP;
 
 use std::{net::IpAddr, time::Duration};
 
@@ -26,6 +32,7 @@ use dicomfs_core::{
 use crate::{
     classes::{Classes, Counted},
     find::{Found, Level},
+    pool::{Key, Pool},
     wire::Channel,
 };
 
@@ -47,6 +54,9 @@ pub struct Config {
     pub timeout: Duration,
     /// Most bytes of the matches of one C-FIND.
     pub max_listing_bytes: u64,
+    /// How long an association that completed its operation waits for the next one; zero
+    /// releases it at once. See [`KEEP`].
+    pub keep: Duration,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -66,6 +76,7 @@ pub struct Dimse {
     id: BackendId,
     config: Config,
     classes: Classes,
+    pool: Pool,
 }
 
 impl Dimse {
@@ -86,9 +97,19 @@ impl Dimse {
                 "dimse",
                 &format!("{}@{}:{}", config.called, config.host, config.port),
             ),
+            pool: Pool::new(config.keep),
             config,
             classes: Classes::default(),
         })
+    }
+
+    /// Keeps a complete association for the next operation with `key`, else aborts it.
+    async fn end(&self, key: Key, ch: Channel, complete: bool) {
+        if complete {
+            self.pool.put(key, ch);
+        } else {
+            ch.close(false).await;
+        }
     }
 
     /// Establishes an association with the proposed presentation contexts of `options`.
@@ -122,17 +143,34 @@ impl Dimse {
         Ok(Ok(Channel::new(assoc)))
     }
 
-    /// Runs one C-FIND on its own association. See [`find::run`].
+    /// Runs one C-FIND. See [`find::run`].
     async fn find(
         &self,
         identifier: &InMemDicomObject,
         wanted: usize,
     ) -> Result<Found, BackendError> {
-        let mut ch = self
+        if let Some(ch) = self.pool.take(&Key::Find) {
+            match self.find_on(ch, identifier, wanted).await {
+                Err(e) if again(&e) => {
+                    tracing::debug!(error = %e, "a C-FIND failed on a kept association");
+                }
+                r => return r,
+            }
+        }
+        let ch = self
             .open(ClientAssociationOptions::new().with_abstract_syntax(find::STUDY_ROOT))
             .await?;
+        self.find_on(ch, identifier, wanted).await
+    }
+
+    async fn find_on(
+        &self,
+        mut ch: Channel,
+        identifier: &InMemDicomObject,
+        wanted: usize,
+    ) -> Result<Found, BackendError> {
         let r = find::run(&mut ch, identifier, wanted, self.config.max_listing_bytes).await;
-        ch.close(matches!(&r, Ok(f) if !f.cut)).await;
+        self.end(Key::Find, ch, matches!(&r, Ok(f) if !f.cut)).await;
         r
     }
 
@@ -180,17 +218,46 @@ impl Dimse {
         class: &Uid,
         sink: &mut Sink<'_>,
     ) -> Result<u64, BackendError> {
+        let k = Key::Get(class.clone());
+        if let Some(ch) = self.pool.take(&k) {
+            let mut counted = Counted::new(sink);
+            match self.retrieve_on(ch, key, class, &mut counted).await {
+                Err(e) if counted.written == 0 && again(&e) => {
+                    tracing::debug!(error = %e, "a C-GET failed on a kept association");
+                }
+                r => return r,
+            }
+        }
         let mut options = ClientAssociationOptions::new()
             .with_abstract_syntax(get::STUDY_ROOT)
             .with_role_selection(class.as_str(), false, true);
         for &ts in get::SYNTAXES {
             options = options.with_presentation_context(class.as_str(), vec![ts]);
         }
-        let mut ch = self.open(options).await?;
+        let ch = self.open(options).await?;
+        self.retrieve_on(ch, key, class, sink).await
+    }
+
+    async fn retrieve_on(
+        &self,
+        mut ch: Channel,
+        key: &InstanceKey,
+        class: &Uid,
+        sink: &mut Sink<'_>,
+    ) -> Result<u64, BackendError> {
         let r = get::run(&mut ch, key, sink).await;
-        ch.close(r.is_ok()).await;
+        self.end(Key::Get(class.clone()), ch, r.is_ok()).await;
         r
     }
+}
+
+/// Whether a read that failed on a kept association runs again on a new one: the failures
+/// that an association the server ended can cause.
+fn again(e: &BackendError) -> bool {
+    matches!(
+        e,
+        BackendError::Unavailable(_) | BackendError::Protocol(_) | BackendError::Io(_)
+    )
 }
 
 fn title(ae: &str, role: &'static str) -> Result<(), ConfigError> {
@@ -303,6 +370,7 @@ mod tests {
             calling: calling.into(),
             timeout: Duration::from_secs(1),
             max_listing_bytes: 1 << 20,
+            keep: KEEP,
         }
     }
 

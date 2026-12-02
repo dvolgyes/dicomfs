@@ -1,9 +1,12 @@
-//! C-STORE of one validated file on an association of its own.
+//! C-STORE of one validated file.
 //!
 //! The association proposes only the SOP class of the file in the transfer syntax of the file,
 //! and the data set after the file meta group is sent as it is: dicomfs does not transcode. A
-//! server that does not accept this pair refuses the store. Each PDU write and the wait for the
-//! response have the configured timeout, so a long store that progresses does not time out.
+//! server that does not accept this pair refuses the store. A kept association with the same
+//! pair carries the store when one waits. The store is never sent twice, because the file is
+//! read only once: when the server ends a kept association while the store starts, the store
+//! fails. Each PDU write and the wait for the response have the configured timeout, so a long
+//! store that progresses does not time out.
 //!
 //! Status 0000 is success and Bxxx success with a warning; 0111 (duplicate SOP instance) is
 //! [`UploadError::Exists`], A7xx (out of resources) a temporary failure, any other status a
@@ -18,6 +21,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::{
     Dimse, MAX_PDU,
+    pool::Key,
     wire::{self, C_STORE_RQ, C_STORE_RSP, Channel, element},
 };
 
@@ -27,12 +31,17 @@ const DUPLICATE: u16 = 0x0111;
 impl Upload for Dimse {
     async fn store(&self, file: &mut Source<'_>, item: &Item) -> Result<Receipt, UploadError> {
         let (class, syntax) = (item.class.as_str(), item.syntax.as_str());
-        let options =
-            ClientAssociationOptions::new().with_presentation_context(class, vec![syntax]);
-        let mut ch = match self.associate(options).await.map_err(upload)? {
-            Ok(ch) => ch,
-            Err(UlError::NoAcceptedPresentationContexts { .. }) => return Err(refused()),
-            Err(e) => return Err(upload(wire::link(e))),
+        let key = Key::Store(item.class.clone(), item.syntax.clone());
+        let mut ch = if let Some(ch) = self.pool.take(&key) {
+            ch
+        } else {
+            let options =
+                ClientAssociationOptions::new().with_presentation_context(class, vec![syntax]);
+            match self.associate(options).await.map_err(upload)? {
+                Ok(ch) => ch,
+                Err(UlError::NoAcceptedPresentationContexts { .. }) => return Err(refused()),
+                Err(e) => return Err(upload(wire::link(e))),
+            }
         };
         let accepted = ch
             .context(class)
@@ -43,7 +52,7 @@ impl Upload for Dimse {
             return Err(refused());
         };
         let r = send(&mut ch, pc, file, item).await;
-        ch.close(r.is_ok()).await;
+        self.end(key, ch, r.is_ok()).await;
         let receipt = outcome(r.map_err(upload)?)?;
         self.classes
             .remember([(item.key.instance.clone(), item.class.clone())]);
@@ -65,7 +74,7 @@ async fn send(
         class,
         true,
         [
-            element(tags::MESSAGE_ID, VR::US, 1_u16),
+            element(tags::MESSAGE_ID, VR::US, ch.message_id()),
             element(tags::PRIORITY, VR::US, 0_u16),
             element(
                 tags::AFFECTED_SOP_INSTANCE_UID,

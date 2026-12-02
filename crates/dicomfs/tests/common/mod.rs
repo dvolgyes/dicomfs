@@ -54,6 +54,7 @@ pub(crate) fn dimse(server: &Orthanc) -> Arc<Dimse> {
         calling: "DICOMFS".into(),
         timeout: Duration::from_secs(30),
         max_listing_bytes: 64 << 20,
+        keep: dicomfs_dimse::KEEP,
     })
     .expect("valid configuration");
     Arc::new(backend)

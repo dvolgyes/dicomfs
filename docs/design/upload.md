@@ -127,7 +127,9 @@ Instead, a store fails when the server takes no data for one timeout, or gives n
   dicomfs never follows a URL in the response.
 
 **DIMSE (C-STORE).**
-Each file gets an association of its own that proposes only the SOP class of the file in the transfer syntax of the file.
+The association proposes only the SOP class of the file in the transfer syntax of the file.
+An association that completed a store waits 10 ms for the next store with the same pair, so the files of one copy share it.
+The store is never sent twice, because the spool is read once: if the server ends a waiting association just as the store starts, the store fails.
 The data set after the meta group goes as it is, in fragments that fit the PDU size of the server; dicomfs does not transcode.
 A server that does not accept this pair refuses the store.
 Each PDU write and the wait for the response have the timeout, so a long store that progresses does not time out.

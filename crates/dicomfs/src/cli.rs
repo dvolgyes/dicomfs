@@ -308,6 +308,7 @@ impl ServerArgs {
             calling: self.calling_ae.clone(),
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
+            keep: dicomfs_dimse::KEEP,
         })
     }
 }

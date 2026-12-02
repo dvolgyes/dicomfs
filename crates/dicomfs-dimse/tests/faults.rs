@@ -14,26 +14,35 @@ use dicomfs_core::{
 };
 use dicomfs_dimse::{Config, Dimse};
 use jiff::civil::date;
-use scp::{AE_TITLE, Get, Plan, Scp, Store, el, text};
+use scp::{AE_TITLE, Get, Plan, Scp, Store, Then, el, text};
 
 const STUDY: &str = "1.2.826.0.1.1";
 const SERIES: &str = "1.2.826.0.1.1.2";
 const INSTANCE: &str = "1.2.826.0.1.1.2.3";
 
-fn backend(scp: &Scp, called: &str, timeout: Duration, max_listing_bytes: u64) -> Dimse {
-    Dimse::new(Config {
+fn config(scp: &Scp, called: &str, timeout: Duration, max_listing_bytes: u64) -> Config {
+    Config {
         host: scp.addr.ip().to_string(),
         port: scp.addr.port(),
         called: called.into(),
         calling: "DICOMFS".into(),
         timeout,
         max_listing_bytes,
-    })
-    .expect("valid configuration")
+        keep: Duration::from_secs(5),
+    }
+}
+
+fn backend(scp: &Scp, called: &str, timeout: Duration, max_listing_bytes: u64) -> Dimse {
+    Dimse::new(config(scp, called, timeout, max_listing_bytes)).expect("valid configuration")
 }
 
 fn client(scp: &Scp) -> Dimse {
     backend(scp, AE_TITLE, Duration::from_secs(5), 1 << 20)
+}
+
+fn keeping(scp: &Scp, keep: Duration) -> Dimse {
+    let c = config(scp, AE_TITLE, Duration::from_secs(5), 1 << 20);
+    Dimse::new(Config { keep, ..c }).expect("valid configuration")
 }
 
 fn uid(s: &str) -> Uid {
@@ -125,6 +134,7 @@ async fn a_closed_port_is_unavailable() {
         calling: "DICOMFS".into(),
         timeout: Duration::from_secs(5),
         max_listing_bytes: 1 << 20,
+        keep: dicomfs_dimse::KEEP,
     })
     .expect("valid configuration");
     let err = b.series(&uid(STUDY)).await.expect_err("refused");
@@ -603,4 +613,148 @@ async fn a_store_answered_by_another_message_is_a_protocol_error() {
             "{field:04X}: {r:?}"
         );
     }
+}
+
+fn message_id(o: &InMemDicomObject) -> u16 {
+    o.get(tags::MESSAGE_ID)
+        .and_then(|e| e.to_int::<u16>().ok())
+        .expect("message ID")
+}
+
+#[tokio::test]
+async fn consecutive_stores_share_an_association_with_new_message_ids() {
+    let scp = Scp::start(Plan::default()).await;
+    let dimse = client(&scp);
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    for _ in 0..3 {
+        dimse.store(&mut &f[..], &item).await.expect("stored");
+    }
+    assert_eq!(scp.associations(), (1, 0));
+    let ids: Vec<_> = scp
+        .stores()
+        .iter()
+        .map(|s| message_id(&s.command))
+        .collect();
+    assert_eq!(ids, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn consecutive_listings_and_retrieves_share_associations() {
+    let scp = Scp::start(Plan {
+        matches: class(),
+        get: sent(instance()),
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    for _ in 0..3 {
+        dimse
+            .instances(&uid(STUDY), &uid(SERIES))
+            .await
+            .expect("listing");
+        dimse.fetch(&key(), &mut Vec::new()).await.expect("fetch");
+    }
+    assert_eq!(
+        scp.associations(),
+        (2, 0),
+        "one C-FIND and one C-GET association"
+    );
+    assert_eq!(scp.requests().len(), 6);
+}
+
+#[tokio::test]
+async fn an_idle_association_is_released() {
+    let scp = Scp::start(Plan::default()).await;
+    let dimse = keeping(&scp, Duration::from_millis(200));
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    dimse.store(&mut &f[..], &item).await.expect("stored");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(scp.associations(), (1, 1));
+    dimse.store(&mut &f[..], &item).await.expect("stored");
+    assert_eq!(scp.associations(), (2, 1));
+}
+
+#[tokio::test]
+async fn a_zero_keep_time_releases_each_association_at_once() {
+    let scp = Scp::start(Plan::default()).await;
+    let dimse = keeping(&scp, Duration::ZERO);
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    for _ in 0..2 {
+        dimse.store(&mut &f[..], &item).await.expect("stored");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(scp.associations(), (2, 2));
+}
+
+#[tokio::test]
+async fn an_association_that_the_server_ended_is_not_reused() {
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    for then in [Then::Release, Then::Close] {
+        let scp = Scp::start(Plan {
+            then,
+            ..Plan::default()
+        })
+        .await;
+        let dimse = client(&scp);
+        for _ in 0..2 {
+            dimse.store(&mut &f[..], &item).await.expect("stored");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(scp.associations().0, 2, "{then:?}");
+        assert_eq!(scp.stores().len(), 2, "{then:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_listing_cut_at_its_limit_ends_its_association() {
+    let scp = Scp::start(Plan {
+        matches: (1..=5).map(|n| study(n, "P1")).collect(),
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    for _ in 0..2 {
+        let listing = dimse.studies(&StudyQuery::all(2)).await.expect("studies");
+        assert!(listing.truncated);
+    }
+    assert_eq!(scp.associations().0, 2);
+}
+
+#[tokio::test]
+async fn reads_that_fail_on_a_kept_association_run_again_on_a_new_one() {
+    let scp = Scp::start(Plan {
+        matches: class(),
+        get: sent(instance()),
+        then: Then::AbortNext,
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    for _ in 0..2 {
+        dimse
+            .instances(&uid(STUDY), &uid(SERIES))
+            .await
+            .expect("listing");
+        let mut out = Vec::new();
+        dimse.fetch(&key(), &mut out).await.expect("fetch");
+        assert_eq!(&out[128..132], b"DICM");
+    }
+    assert_eq!(scp.associations().0, 4);
+    assert_eq!(scp.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn a_store_that_fails_on_a_kept_association_is_not_sent_again() {
+    let scp = Scp::start(Plan {
+        then: Then::AbortNext,
+        ..Plan::default()
+    })
+    .await;
+    let dimse = client(&scp);
+    let (f, item) = upload(&entries::EXPLICIT_VR_LITTLE_ENDIAN.erased(), 10);
+    dimse.store(&mut &f[..], &item).await.expect("stored");
+    let r = dimse.store(&mut &f[..], &item).await;
+    assert!(matches!(r, Err(UploadError::Unavailable(_))), "{r:?}");
+    assert_eq!(scp.associations().0, 1);
+    assert_eq!(scp.stores().len(), 1);
 }

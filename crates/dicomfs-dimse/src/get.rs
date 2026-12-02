@@ -75,7 +75,7 @@ pub(crate) async fn run(
         STUDY_ROOT,
         true,
         [
-            element(tags::MESSAGE_ID, VR::US, 1_u16),
+            element(tags::MESSAGE_ID, VR::US, ch.message_id()),
             element(tags::PRIORITY, VR::US, 0_u16),
         ],
     )?;

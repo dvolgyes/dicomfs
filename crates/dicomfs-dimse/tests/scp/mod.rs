@@ -14,7 +14,7 @@ use dicom_transfer_syntax_registry::entries;
 use dicom_ul::{
     ServerAssociationOptions,
     association::AsyncServerAssociation,
-    pdu::{PDataValue, PDataValueType, Pdu, PresentationContextResultReason},
+    pdu::{AbortRQSource, PDataValue, PDataValueType, Pdu, PresentationContextResultReason},
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -54,6 +54,19 @@ pub(crate) enum Store {
     Abort,
 }
 
+/// What the server does after the first operation of an association.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Answers more operations until the client releases the association.
+    Serve,
+    /// Requests a release at once.
+    Release,
+    /// Closes the connection at once.
+    Close,
+    /// Aborts the association at the next request.
+    AbortNext,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
     /// Pending C-FIND responses, one per match.
@@ -65,6 +78,7 @@ pub(crate) struct Plan {
     pub(crate) max_pdu: u32,
     /// Accepts connections but never answers.
     pub(crate) silent: bool,
+    pub(crate) then: Then,
 }
 
 impl Default for Plan {
@@ -80,6 +94,7 @@ impl Default for Plan {
             store: Store::Status(0),
             max_pdu: 16 << 10,
             silent: false,
+            then: Then::Serve,
         }
     }
 }
@@ -99,6 +114,9 @@ pub(crate) struct Stored {
 struct Log {
     requests: Vec<InMemDicomObject>,
     stores: Vec<Stored>,
+    associations: usize,
+    /// Release requests of the client.
+    releases: usize,
 }
 
 #[derive(Debug)]
@@ -137,6 +155,12 @@ impl Scp {
     pub(crate) fn stores(&self) -> Vec<Stored> {
         self.log.lock().expect("lock").stores.clone()
     }
+
+    /// Established associations and release requests of the client.
+    pub(crate) fn associations(&self) -> (usize, usize) {
+        let log = self.log.lock().expect("lock");
+        (log.associations, log.releases)
+    }
 }
 
 async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
@@ -152,21 +176,59 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
     else {
         return;
     };
-    if let Store::Abort = plan.store {
-        let Some(Pdu::PData { data }) = a.receive().await.ok() else {
-            return;
-        };
-        if data.iter().any(|v| v.value_type == PDataValueType::Command) {
-            let _ = a.abort().await;
+    log.lock().expect("lock").associations += 1;
+    let mut served = false;
+    loop {
+        if served && plan.then == Then::AbortNext {
+            match a.receive().await {
+                Ok(Pdu::ReleaseRQ) => {
+                    log.lock().expect("lock").releases += 1;
+                    let _ = a.send(&Pdu::ReleaseRP).await;
+                }
+                Ok(_) => {
+                    let _ = a.abort().await;
+                }
+                Err(_) => {}
+            }
             return;
         }
+        if let Store::Abort = plan.store {
+            let Some(Pdu::PData { data }) = a.receive().await.ok() else {
+                return;
+            };
+            if data.iter().any(|v| v.value_type == PDataValueType::Command) {
+                let _ = a.abort().await;
+                return;
+            }
+        }
+        let Some(m) = request(&mut a, log).await else {
+            return;
+        };
+        if !operation(&mut a, plan, m, log).await {
+            return;
+        }
+        served = true;
+        match plan.then {
+            Then::Release => {
+                let _ = a.send(&Pdu::ReleaseRQ).await;
+                let _ = a.receive().await;
+                return;
+            }
+            Then::Close => return,
+            Then::Serve | Then::AbortNext => {}
+        }
     }
-    let Some(m) = request(&mut a).await else {
-        return;
-    };
+}
+
+/// Answers one request as `plan` says; false when the association ended.
+async fn operation(
+    a: &mut AsyncServerAssociation<TcpStream>,
+    plan: &Plan,
+    m: Message,
+    log: &Mutex<Log>,
+) -> bool {
     if number(&m.command, tags::COMMAND_FIELD) == 0x0001 {
-        store(&mut a, plan.store, m, log).await;
-        return;
+        return store(a, plan.store, m, log).await;
     }
     log.lock().expect("lock").requests.push(m.identifier());
     let (pc, command) = (m.pc, m.command);
@@ -174,21 +236,19 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
     match number(&command, tags::COMMAND_FIELD) {
         0x0020 => {
             for m in &plan.matches {
-                send(
-                    &mut a,
-                    pc,
-                    &response(0x8020, &class, 0xFF00, true, &[]),
-                    Some(m),
-                )
-                .await;
+                send(a, pc, &response(0x8020, &class, 0xFF00, true, &[]), Some(m)).await;
             }
             let last = response(0x8020, &class, plan.find_status, false, &[]);
-            send(&mut a, pc, &last, None).await;
+            send(a, pc, &last, None).await;
         }
         0x0010 => match &plan.get {
             Get::Abort => {
-                let _ = a.abort().await;
-                return;
+                let _ = a
+                    .send(&Pdu::AbortRQ {
+                        source: AbortRQSource::ServiceUser,
+                    })
+                    .await;
+                return false;
             }
             Get::Final {
                 status,
@@ -196,7 +256,7 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
                 failed,
             } => {
                 let last = response(0x8010, &class, *status, false, &counts(*completed, *failed));
-                send(&mut a, pc, &last, None).await;
+                send(a, pc, &last, None).await;
             }
             Get::Send {
                 data_set,
@@ -205,11 +265,10 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
                 status,
             } => {
                 let stored = text(data_set, tags::SOP_CLASS_UID);
-                let Some(store) = storage(&a, &stored) else {
+                let Some(store) = storage(a, &stored) else {
                     let last = response(0x8010, &class, 0xA702, false, &counts(0, 1));
-                    send(&mut a, pc, &last, None).await;
-                    release(&mut a).await;
-                    return;
+                    send(a, pc, &last, None).await;
+                    return true;
                 };
                 for _ in 0..*copies {
                     let rq = InMemDicomObject::command_from_element_iter([
@@ -220,32 +279,32 @@ async fn serve(tcp: TcpStream, plan: &Plan, log: &Mutex<Log>) {
                         el(tags::COMMAND_DATA_SET_TYPE, VR::US, 0_u16),
                         el(tags::AFFECTED_SOP_INSTANCE_UID, VR::UI, instance.as_str()),
                     ]);
-                    send(&mut a, store, &rq, Some(data_set)).await;
-                    if request(&mut a).await.is_none() {
-                        return;
+                    send(a, store, &rq, Some(data_set)).await;
+                    if request(a, log).await.is_none() {
+                        return false;
                     }
                 }
                 let n = u16::try_from(*copies).expect("few copies");
                 let last = response(0x8010, &class, *status, false, &counts(n, 0));
-                send(&mut a, pc, &last, None).await;
+                send(a, pc, &last, None).await;
             }
         },
-        _ => return,
+        _ => return false,
     }
-    release(&mut a).await;
+    true
 }
 
-/// Records a C-STORE request and answers it as `plan` says.
+/// Records a C-STORE request and answers it as `plan` says; false when the association ended.
 async fn store(
     a: &mut AsyncServerAssociation<TcpStream>,
     plan: Store,
     m: Message,
     log: &Mutex<Log>,
-) {
+) -> bool {
     let (field, status) = match plan {
         Store::Status(s) => (0x8001, s),
         Store::Field(f) => (f, 0),
-        Store::Abort => return,
+        Store::Abort => return false,
     };
     let syntax = a
         .presentation_contexts()
@@ -270,17 +329,7 @@ async fn store(
         &[el(tags::AFFECTED_SOP_INSTANCE_UID, VR::UI, instance)],
     );
     send(a, pc, &rsp, None).await;
-    release(a).await;
-}
-
-/// Answers the release request of the client.
-async fn release(a: &mut AsyncServerAssociation<TcpStream>) {
-    while let Ok(pdu) = a.receive().await {
-        if matches!(pdu, Pdu::ReleaseRQ) {
-            let _ = a.send(&Pdu::ReleaseRP).await;
-            return;
-        }
-    }
+    true
 }
 
 /// The accepted presentation context for the storage `class`.
@@ -345,13 +394,20 @@ impl Message {
 }
 
 /// Receives one message: the context, the command set and the data set (empty without one).
-async fn request(a: &mut AsyncServerAssociation<TcpStream>) -> Option<Message> {
+/// A release request is answered and ends the association.
+async fn request(a: &mut AsyncServerAssociation<TcpStream>, log: &Mutex<Log>) -> Option<Message> {
     let (mut command, mut data, mut pc) = (Vec::new(), Vec::new(), 0);
     let mut fragments = Vec::new();
     let mut command_done = false;
     loop {
-        let Pdu::PData { data: values } = a.receive().await.ok()? else {
-            return None;
+        let values = match a.receive().await.ok()? {
+            Pdu::PData { data } => data,
+            Pdu::ReleaseRQ => {
+                log.lock().expect("lock").releases += 1;
+                let _ = a.send(&Pdu::ReleaseRP).await;
+                return None;
+            }
+            _ => return None,
         };
         for v in values {
             pc = v.presentation_context_id;

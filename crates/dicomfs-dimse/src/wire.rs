@@ -151,6 +151,8 @@ pub(crate) fn syntax(uid: &str) -> Result<TransferSyntax, BackendError> {
 pub(crate) struct Channel {
     assoc: AsyncClientAssociation<TcpStream>,
     queue: VecDeque<PDataValue>,
+    /// Message ID of the last request.
+    last: u16,
 }
 
 impl std::fmt::Debug for Channel {
@@ -166,7 +168,28 @@ impl Channel {
         Self {
             assoc,
             queue: VecDeque::new(),
+            last: 0,
         }
+    }
+
+    /// A new message ID for a request; IDs differ between the requests of an association.
+    pub(crate) fn message_id(&mut self) -> u16 {
+        self.last = self.last.checked_add(1).unwrap_or(1);
+        self.last
+    }
+
+    /// Whether the association can carry another operation: nothing is pending, and the
+    /// server neither closed the connection nor sent anything since the last operation.
+    pub(crate) fn usable(&mut self) -> bool {
+        let mut byte = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut byte);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        self.queue.is_empty()
+            && self
+                .assoc
+                .inner_stream()
+                .poll_peek(&mut cx, &mut buf)
+                .is_pending()
     }
 
     /// The accepted presentation context for `abstract_syntax`, and its transfer syntax.

@@ -265,6 +265,9 @@ Sizes are bytes, or use `KiB`, `MiB`, `GiB` or `TiB`.
 - DIMSE: dicomfs uses the Study Root model only, and retrieves with C-GET only (no C-MOVE).
   It has no TLS.
   When a listing stops at its limit, dicomfs aborts the association instead of sending C-CANCEL.
+  An association that completes its operation waits 10 ms for the next operation with the same presentation contexts, so the files of one copy share an association.
+  A listing or retrieve that fails on a waiting association runs once more on a new one, unless it timed out or already gave data.
+  A store never runs twice: if the server ends a waiting association just as the store starts, the store fails.
   A retrieve needs the SOP class of the instance.
   dicomfs remembers the class from its own listings and stores; for any other instance it first asks the peer, on a second association.
   If a retrieve with a remembered class gets no data, dicomfs asks the peer for the class and retries once.
