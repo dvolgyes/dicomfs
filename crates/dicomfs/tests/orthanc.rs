@@ -1,5 +1,6 @@
-//! End-to-end tests through a kernel mount over a real Orthanc server, with each backend.
-//! Need Docker and `/dev/fuse`; run in the `it` profile.
+//! End-to-end tests through a kernel mount over a real Orthanc server, with each backend, and
+//! over a pynetdicom server that checks the DIMSE user identity. Need Docker and
+//! `/dev/fuse`; run in the `it` profile.
 
 #![allow(clippy::missing_panics_doc)]
 
@@ -24,6 +25,7 @@ use dicomfs_testkit::{
     contract::same_data_set,
     fixture,
     orthanc::{AE_TITLE, Options, Orthanc, Pki},
+    pynetdicom::{self, Expect, Pynetdicom},
 };
 use nix::{sys::signal::Signal, unistd::Pid};
 use tempfile::TempDir;
@@ -419,4 +421,92 @@ fn it_the_command_mounts_a_server_that_needs_credentials() {
     ];
     let p = Process::mount(&dimse, &[]);
     shows_the_archive(&p);
+}
+
+/// The number of studies that the mount lists, or the error of the listing.
+fn studies(p: &Process) -> io::Result<usize> {
+    Ok(fs::read_dir(p.at("studies"))?.count())
+}
+
+/// The command sends the identity of its flags, files and environment, and a server that
+/// checks it accepts it.
+#[test]
+fn it_the_command_sends_its_dimse_identity() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let pki = Pki::generate();
+    let secrets = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("secrets");
+    let s = secrets.path();
+    let password = file(s, "password", "s3cret\n", 0o600);
+    let wrong = file(s, "wrong", "secret\n", 0o600);
+    let token = file(s, "token", "t0ken\n", 0o600);
+    let ca = file(s, "ca.pem", &pki.ca, 0o644);
+    let cert = file(s, "client.pem", &pki.client_cert, 0o644);
+    let key = file(s, "client.key", &pki.client_key, 0o600);
+    let count = Archive::standard().studies().len();
+    let start = |expect, tls| rt.block_on(Pynetdicom::start(&fixture::standard(), expect, tls));
+    let address = |server: &Pynetdicom| {
+        let (host, port) = server.dimse();
+        [
+            "--dimse-host".to_owned(),
+            host,
+            "--dimse-port".to_owned(),
+            port.to_string(),
+            "--called-ae".to_owned(),
+            pynetdicom::AE_TITLE.to_owned(),
+        ]
+    };
+
+    let server = start(Expect::Password("alice", "s3cret"), Some(&pki));
+    let peer = address(&server);
+    let tls = [
+        "--dimse-tls",
+        "--ca-file",
+        &ca,
+        "--client-cert",
+        &cert,
+        "--client-key",
+        &key,
+    ];
+    let base: Vec<&str> = peer
+        .iter()
+        .map(String::as_str)
+        .chain(tls)
+        .chain(["--username", "alice"])
+        .collect();
+    let p = Process::mount(&[&base[..], &["--password-file", &password]].concat(), &[]);
+    shows_the_archive(&p);
+    drop(p);
+    let p = Process::mount(&base, &[("DICOMFS_PASSWORD", "s3cret")]);
+    assert_eq!(studies(&p).expect("studies"), count, "{}", p.log());
+    drop(p);
+    let p = Process::mount(&[&base[..], &["--password-file", &wrong]].concat(), &[]);
+    let r = studies(&p);
+    assert!(r.is_err(), "{r:?}\n{}", p.log());
+    drop(p);
+    drop(server);
+
+    let server = start(Expect::User("alice"), None);
+    let peer = address(&server);
+    let base: Vec<&str> = peer.iter().map(String::as_str).collect();
+    let p = Process::mount(&[&base[..], &["--username", "alice"]].concat(), &[]);
+    assert_eq!(studies(&p).expect("studies"), count, "{}", p.log());
+    drop(p);
+    drop(server);
+
+    let server = start(Expect::Jwt("t0ken"), None);
+    let peer = address(&server);
+    let base: Vec<&str> = peer.iter().map(String::as_str).collect();
+    let p = Process::mount(&[&base[..], &["--token-file", &token]].concat(), &[]);
+    assert_eq!(studies(&p).expect("studies"), count, "{}", p.log());
+    drop(p);
+    let p = Process::mount(&base, &[("DICOMFS_TOKEN", "t0ken")]);
+    assert_eq!(studies(&p).expect("studies"), count, "{}", p.log());
+    drop(p);
+    let log = server.log();
+    assert_eq!(
+        log.matches("identity type=5 user=- bytes=5 verified=True")
+            .count(),
+        2,
+        "{log}"
+    );
 }

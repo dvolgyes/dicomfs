@@ -5,7 +5,10 @@
 
 use std::{fs, process::Command, time::Duration};
 
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
 use reqwest::{Client, Method, RequestBuilder};
 
 /// Pinned image: Orthanc with the DICOMweb plugin.
@@ -45,25 +48,30 @@ pub struct Pki {
 
 impl Pki {
     /// Makes new keys and certificates. Each certificate has its own subject name, because
-    /// OpenSSL takes a certificate whose subject is its issuer as self-signed.
+    /// OpenSSL takes a certificate whose subject is its issuer as self-signed. They have the
+    /// extensions that the strict checks of OpenSSL require, which Python 3.13 enables.
     pub fn generate() -> Self {
         let mut params = CertificateParams::new(Vec::new()).expect("CA parameters");
         params
             .distinguished_name
             .push(DnType::CommonName, "dicomfs test CA");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let key = KeyPair::generate().expect("CA key");
         let ca = params.self_signed(&key).expect("CA certificate");
         let issuer = Issuer::new(params, key);
-        let signed = |name: &str| {
+        let signed = |name: &str, purpose: ExtendedKeyUsagePurpose| {
             let key = KeyPair::generate().expect("key");
             let mut params = CertificateParams::new(vec![name.to_owned()]).expect("parameters");
             params.distinguished_name.push(DnType::CommonName, name);
+            params.use_authority_key_identifier_extension = true;
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![purpose];
             let cert = params.signed_by(&key, &issuer).expect("certificate");
             (cert.pem(), key.serialize_pem())
         };
-        let (server_cert, server_key) = signed("127.0.0.1");
-        let (client_cert, client_key) = signed("dicomfs");
+        let (server_cert, server_key) = signed("127.0.0.1", ExtendedKeyUsagePurpose::ServerAuth);
+        let (client_cert, client_key) = signed("dicomfs", ExtendedKeyUsagePurpose::ClientAuth);
         Self {
             ca: ca.pem(),
             server_cert,
@@ -223,7 +231,8 @@ impl Drop for Orthanc {
     }
 }
 
-fn docker(args: &[&str]) -> String {
+/// Runs docker with `args`, and returns the first line of its output.
+pub(crate) fn docker(args: &[&str]) -> String {
     let out = Command::new("docker")
         .args(args)
         .output()

@@ -12,6 +12,8 @@ mod fake;
 pub mod fixture;
 #[cfg(feature = "orthanc")]
 pub mod orthanc;
+#[cfg(feature = "orthanc")]
+pub mod pynetdicom;
 
 pub use archive::Archive;
 pub use clock::FakeClock;

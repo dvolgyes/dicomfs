@@ -100,8 +100,8 @@ Residual risks, owner: the user.
   dicomfs refuses identities of more than 65 000 bytes, the limit of the request format.
 - With `--allow-insecure-dimse` or `--allow-insecure-http`, credentials cross the network in clear.
 - A rejected association does not say why; a wrong passcode shows as "the server rejected the association".
-- Orthanc ignores User Identity Negotiation, so only the scripted DIMSE server of the tests checks the identity that dicomfs sends.
-  No test runs against a real archive that checks it.
+- Orthanc ignores User Identity Negotiation.
+  The tests check the identity that dicomfs sends with the scripted DIMSE server and with a pynetdicom server, but not with an archive of a vendor.
 
 ## Alternatives considered
 
@@ -120,3 +120,5 @@ Residual risks, owner: the user.
 6. Tests against Orthanc with authentication and DICOM TLS.
    Orthanc runs with HTTP Basic authentication, and with DICOM TLS that requires a client certificate from the test CA.
    The tests use the backends and the `dicomfs mount` command, with the password from a file and from `DICOMFS_PASSWORD`.
+7. Tests against a pynetdicom server that checks the user identity, with and without DICOM TLS.
+   The test certificates have the extensions that the strict X.509 checks of OpenSSL require, because Python 3.13 enables these checks.
