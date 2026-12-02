@@ -9,6 +9,17 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace.dependencies]
+dicomfs-core = { path = "crates/dicomfs-core" }
+async-trait = "0.1.92"
+dicom-core = "0.10.1"
+dicom-dictionary-std = "0.10.1"
+dicom-object = "0.10.1"
+jiff = "1.1.0"
+proptest = "1.12.0"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

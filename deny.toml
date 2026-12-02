@@ -19,6 +19,14 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    { crate = "encoding-index-japanese", allow = ["CC0-1.0"] },
+    { crate = "encoding-index-korean", allow = ["CC0-1.0"] },
+    { crate = "encoding-index-simpchinese", allow = ["CC0-1.0"] },
+    { crate = "encoding-index-singlebyte", allow = ["CC0-1.0"] },
+    { crate = "encoding-index-tradchinese", allow = ["CC0-1.0"] },
+    { crate = "encoding_index_tests", allow = ["CC0-1.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

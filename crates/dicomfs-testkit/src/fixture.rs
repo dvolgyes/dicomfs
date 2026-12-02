@@ -1,0 +1,293 @@
+//! Synthetic, PHI-free DICOM Part 10 files.
+//!
+//! The standard fixture covers the cases the filesystem must handle: several patients, one
+//! `PatientID` under two issuers, a name with `/`, a Japanese name, a partial study date, a
+//! pre-1970 date, a time zone offset, an SR series without numbers, and instance-level times.
+
+use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom_dictionary_std::{tags, uids};
+use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+const ROOT: &str = "2.25.1000";
+
+/// UID of fixture study `n`.
+pub fn study_uid(n: u32) -> String {
+    format!("{ROOT}.{n}")
+}
+
+/// One patient and study, with the series below it.
+#[derive(Debug, Clone, Copy)]
+struct StudySpec {
+    n: u32,
+    patient: (&'static str, &'static str, Option<&'static str>),
+    date: &'static str,
+    time: &'static str,
+    description: &'static str,
+    tz: Option<&'static str>,
+    series: &'static [SeriesSpec],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SeriesSpec {
+    modality: &'static str,
+    number: Option<&'static str>,
+    description: Option<&'static str>,
+    instances: &'static [InstanceSpec],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InstanceSpec {
+    number: Option<&'static str>,
+    acquired: Option<&'static str>,
+    acquisition: Option<(&'static str, &'static str)>,
+    content: Option<(&'static str, &'static str)>,
+}
+
+const PLAIN: InstanceSpec = InstanceSpec {
+    number: None,
+    acquired: None,
+    acquisition: None,
+    content: None,
+};
+
+const STUDIES: &[StudySpec] = &[
+    StudySpec {
+        n: 1,
+        patient: ("DOE^JOHN", "P001", None),
+        date: "20240301",
+        time: "101500",
+        description: "CHEST CT",
+        tz: None,
+        series: &[
+            SeriesSpec {
+                modality: "CT",
+                number: Some("2"),
+                description: Some("AXIAL"),
+                instances: &[
+                    InstanceSpec {
+                        number: Some("1"),
+                        acquisition: Some(("20240301", "102101")),
+                        ..PLAIN
+                    },
+                    InstanceSpec {
+                        number: Some("2"),
+                        acquisition: Some(("20240301", "102102")),
+                        ..PLAIN
+                    },
+                    InstanceSpec {
+                        number: Some("3"),
+                        acquisition: Some(("20240301", "102103")),
+                        ..PLAIN
+                    },
+                ],
+            },
+            SeriesSpec {
+                modality: "SR",
+                number: None,
+                description: None,
+                instances: &[InstanceSpec {
+                    content: Some(("20240302", "080000")),
+                    ..PLAIN
+                }],
+            },
+        ],
+    },
+    StudySpec {
+        n: 2,
+        patient: ("DOE^JOHN", "P001", None),
+        date: "20240415",
+        time: "090000",
+        description: "BRAIN MR",
+        tz: None,
+        series: &[SeriesSpec {
+            modality: "MR",
+            number: Some("1"),
+            description: Some("T1"),
+            instances: &[
+                InstanceSpec {
+                    number: Some("1"),
+                    ..PLAIN
+                },
+                InstanceSpec {
+                    number: Some("2"),
+                    ..PLAIN
+                },
+            ],
+        }],
+    },
+    StudySpec {
+        n: 3,
+        patient: ("DOE^JANE", "P001", Some("OTHER")),
+        date: "20230610",
+        time: "143000",
+        description: "ABDOMEN CT",
+        tz: None,
+        series: &[SeriesSpec {
+            modality: "CT",
+            number: Some("1"),
+            description: Some("ABD"),
+            instances: &[InstanceSpec {
+                number: Some("1"),
+                ..PLAIN
+            }],
+        }],
+    },
+    StudySpec {
+        n: 4,
+        patient: ("O/BRIEN^PAT", "P002", Some("HOSP")),
+        date: "2023",
+        time: "",
+        description: "../../etc",
+        tz: Some("+0100"),
+        series: &[SeriesSpec {
+            modality: "US",
+            number: Some("1"),
+            description: Some("CINE"),
+            instances: &[InstanceSpec {
+                number: Some("1"),
+                acquired: Some("20230102030405.123+0100"),
+                ..PLAIN
+            }],
+        }],
+    },
+    StudySpec {
+        n: 5,
+        patient: ("山田^太郎", "P003", None),
+        date: "19650720",
+        time: "0800",
+        description: "HAND",
+        tz: None,
+        series: &[SeriesSpec {
+            modality: "DX",
+            number: Some("1"),
+            description: None,
+            instances: &[InstanceSpec {
+                number: Some("1"),
+                ..PLAIN
+            }],
+        }],
+    },
+];
+
+/// The standard fixture as Part 10 files, in a stable order.
+pub fn standard() -> Vec<Vec<u8>> {
+    let mut files = Vec::new();
+    for s in STUDIES {
+        for (si, series) in (1..).zip(s.series) {
+            for (ii, inst) in (1..).zip(series.instances) {
+                files.push(file(s, series, inst, si, ii));
+            }
+        }
+    }
+    files
+}
+
+fn sop_class(modality: &str) -> &'static str {
+    match modality {
+        "CT" => uids::CT_IMAGE_STORAGE,
+        "MR" => uids::MR_IMAGE_STORAGE,
+        "US" => uids::ULTRASOUND_IMAGE_STORAGE,
+        "DX" => uids::DIGITAL_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION,
+        _ => uids::BASIC_TEXT_SR_STORAGE,
+    }
+}
+
+fn file(s: &StudySpec, series: &SeriesSpec, inst: &InstanceSpec, si: u32, ii: u32) -> Vec<u8> {
+    let study = study_uid(s.n);
+    let series_uid = format!("{study}.{si}");
+    let (name, id, issuer) = s.patient;
+    let mut o = InMemDicomObject::new_empty();
+    let mut put = |tag: Tag, vr: VR, v: &str| {
+        if !v.is_empty() {
+            o.put(DataElement::new(tag, vr, PrimitiveValue::from(v)));
+        }
+    };
+    put(tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
+    put(tags::SOP_CLASS_UID, VR::UI, sop_class(series.modality));
+    put(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        &format!("{series_uid}.{ii}"),
+    );
+    put(tags::STUDY_INSTANCE_UID, VR::UI, &study);
+    put(tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
+    put(tags::PATIENT_NAME, VR::PN, name);
+    put(tags::PATIENT_ID, VR::LO, id);
+    put(
+        tags::ISSUER_OF_PATIENT_ID,
+        VR::LO,
+        issuer.unwrap_or_default(),
+    );
+    put(tags::PATIENT_BIRTH_DATE, VR::DA, "19500101");
+    put(tags::STUDY_DATE, VR::DA, s.date);
+    put(tags::STUDY_TIME, VR::TM, s.time);
+    put(tags::STUDY_DESCRIPTION, VR::LO, s.description);
+    put(
+        tags::TIMEZONE_OFFSET_FROM_UTC,
+        VR::SH,
+        s.tz.unwrap_or_default(),
+    );
+    put(tags::ACCESSION_NUMBER, VR::SH, &format!("ACC{}", s.n));
+    put(tags::STUDY_ID, VR::SH, &s.n.to_string());
+    put(tags::MODALITY, VR::CS, series.modality);
+    put(
+        tags::SERIES_NUMBER,
+        VR::IS,
+        series.number.unwrap_or_default(),
+    );
+    put(
+        tags::SERIES_DESCRIPTION,
+        VR::LO,
+        series.description.unwrap_or_default(),
+    );
+    put(tags::SERIES_DATE, VR::DA, s.date);
+    put(tags::SERIES_TIME, VR::TM, s.time);
+    put(
+        tags::INSTANCE_NUMBER,
+        VR::IS,
+        inst.number.unwrap_or_default(),
+    );
+    put(
+        tags::ACQUISITION_DATE_TIME,
+        VR::DT,
+        inst.acquired.unwrap_or_default(),
+    );
+    let (ad, at) = inst.acquisition.unwrap_or_default();
+    put(tags::ACQUISITION_DATE, VR::DA, ad);
+    put(tags::ACQUISITION_TIME, VR::TM, at);
+    let (cd, ct) = inst.content.unwrap_or_default();
+    put(tags::CONTENT_DATE, VR::DA, cd);
+    put(tags::CONTENT_TIME, VR::TM, ct);
+    if series.modality != "SR" {
+        image(&mut o, si * 100 + ii);
+    }
+    let meta = FileMetaTableBuilder::new().transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN);
+    let f = o.with_meta(meta).expect("fixture metadata is complete");
+    let mut out = Vec::new();
+    f.write_all(&mut out).expect("writing to memory succeeds");
+    out
+}
+
+fn image(o: &mut InMemDicomObject, seed: u32) {
+    let us = |v: u16| PrimitiveValue::from(v);
+    o.put(DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, us(1)));
+    o.put(DataElement::new(
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        PrimitiveValue::from("MONOCHROME2"),
+    ));
+    o.put(DataElement::new(tags::ROWS, VR::US, us(4)));
+    o.put(DataElement::new(tags::COLUMNS, VR::US, us(4)));
+    o.put(DataElement::new(tags::BITS_ALLOCATED, VR::US, us(16)));
+    o.put(DataElement::new(tags::BITS_STORED, VR::US, us(12)));
+    o.put(DataElement::new(tags::HIGH_BIT, VR::US, us(11)));
+    o.put(DataElement::new(tags::PIXEL_REPRESENTATION, VR::US, us(0)));
+    let pixels: Vec<u8> = (0..32u32)
+        .map(|i| u8::try_from((seed * 7 + i) % 251).unwrap_or(0))
+        .collect();
+    o.put(DataElement::new(
+        tags::PIXEL_DATA,
+        VR::OW,
+        PrimitiveValue::from(pixels),
+    ));
+}
