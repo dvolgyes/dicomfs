@@ -152,3 +152,23 @@ async fn it_orthanc_over_dicom_tls_meets_the_contract() {
         );
     }
 }
+
+/// The largest identity that dicomfs sends makes an association request much larger than
+/// the largest PDU of Orthanc, 16 KiB.
+#[tokio::test]
+async fn it_orthanc_accepts_the_longest_identity() {
+    let server = Orthanc::start(&fixture::standard()).await;
+    for n in [16_000, 65_000] {
+        let b = Dimse::new(Config {
+            identity: Some(Identity::Jwt("a".repeat(n))),
+            ..config(&server)
+        })
+        .expect("valid configuration");
+        let r = b.studies(&StudyQuery::all(10)).await;
+        assert_eq!(
+            r.expect("studies").items.len(),
+            Archive::standard().studies().len(),
+            "{n} bytes"
+        );
+    }
+}

@@ -96,6 +96,7 @@ Residual risks, owner: the user.
 - A DIMSE peer that ignores User Identity Negotiation accepts any identity; dicomfs cannot tell.
   dicomfs does not ask the peer for a positive response, because dicom-ul 0.10 always sends the request without it.
 - A DIMSE peer can refuse an association request larger than its largest PDU, often 16 KiB; a long JSON Web Token then fails.
+  Orthanc accepts it: a test sends an identity of 65 000 bytes.
   dicomfs refuses identities of more than 65 000 bytes, the limit of the request format.
 - With `--allow-insecure-dimse` or `--allow-insecure-http`, credentials cross the network in clear.
 - A rejected association does not say why; a wrong passcode shows as "the server rejected the association".
