@@ -41,6 +41,7 @@ pub(crate) fn dicomweb(server: &Orthanc) -> Arc<DicomWeb> {
         max_listing_bytes: 64 << 20,
         allow_insecure_http: false,
         ca: None,
+        client_cert: None,
     })
     .expect("loopback http is allowed");
     Arc::new(backend)

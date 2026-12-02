@@ -16,11 +16,13 @@ use async_trait::async_trait;
 use dicom_dictionary_std::tags;
 use dicom_object::InMemDicomObject;
 use dicomfs_core::{
-    Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
-    Series, Sink, Study, StudyQuery, Uid, attributes,
+    Backend, BackendError, BackendId, ClientCert, Instance, InstanceKey, Listing, Patient,
+    PatientQuery, Series, Sink, Study, StudyQuery, Uid, attributes,
 };
 use futures_util::StreamExt;
-use reqwest::{Certificate, Client, RequestBuilder, Response, StatusCode, Url, header, redirect};
+use reqwest::{
+    Certificate, Client, Identity, RequestBuilder, Response, StatusCode, Url, header, redirect,
+};
 use tokio::io::AsyncWriteExt;
 
 pub use crate::auth::Auth;
@@ -46,6 +48,8 @@ pub struct Config {
     pub max_listing_bytes: u64,
     /// PEM certificates of authorities trusted in addition to the system roots.
     pub ca: Option<Vec<u8>>,
+    /// Certificate that the client shows when the server asks for one.
+    pub client_cert: Option<ClientCert>,
     /// Allows plain `http` to hosts other than the loopback interface.
     pub allow_insecure_http: bool,
 }
@@ -71,6 +75,11 @@ pub enum ConfigError {
     TokenCommand(String),
     #[error("the CA file holds no valid PEM certificate")]
     Ca,
+    #[error(
+        "the client certificate and key must be PEM files that hold certificates and one \
+         private key, of a type that TLS supports, and the key must match the certificate"
+    )]
+    ClientCert,
     #[error("cannot set up the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
 }
@@ -112,12 +121,17 @@ impl DicomWeb {
             }
             None => Vec::new(),
         };
+        let identity = config.client_cert.as_ref().map(identity).transpose()?;
         let builder = || {
-            Client::builder()
+            let b = Client::builder()
                 .redirect(redirect::Policy::none())
                 .connect_timeout(config.timeout)
                 .user_agent(concat!("dicomfs/", env!("CARGO_PKG_VERSION")))
-                .tls_certs_merge(certs.clone())
+                .tls_certs_merge(certs.clone());
+            match &identity {
+                Some(i) => b.identity(i.clone()),
+                None => b,
+            }
         };
         let client = builder()
             .read_timeout(config.timeout)
@@ -272,6 +286,17 @@ impl DicomWeb {
 
 fn authorized(r: RequestBuilder, c: &Credential) -> RequestBuilder {
     r.header(header::AUTHORIZATION, c.value.clone())
+}
+
+/// The TLS identity of `c`, after a check that TLS accepts the key with the certificate.
+fn identity(c: &ClientCert) -> Result<Identity, ConfigError> {
+    let pem = [c.chain(), b"\n", c.key()].concat();
+    let i = Identity::from_pem(&pem).map_err(|_| ConfigError::ClientCert)?;
+    Client::builder()
+        .identity(i.clone())
+        .build()
+        .map_err(|_| ConfigError::ClientCert)?;
+    Ok(i)
 }
 
 fn loopback(url: &Url) -> bool {
@@ -445,6 +470,7 @@ mod tests {
             max_listing_bytes: 1 << 20,
             allow_insecure_http: false,
             ca: None,
+            client_cert: None,
         }
     }
 

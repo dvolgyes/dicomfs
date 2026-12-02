@@ -12,7 +12,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use dicomfs::{DiskOptions, Policy, Uploading};
-use dicomfs_core::Upload;
+use dicomfs_core::{ClientCert, Upload};
 use dicomfs_dicomweb::{Auth, Config};
 use dicomfs_vfs::yaml::{Bulk, Yaml};
 use jiff::{Span, SpanRelativeTo, tz::TimeZone};
@@ -301,6 +301,14 @@ pub(crate) struct ServerArgs {
     /// you or root may write to it.
     #[arg(long)]
     ca_file: Option<PathBuf>,
+    /// PEM file with the certificate that dicomfs shows to a server that asks for one, and
+    /// the certificates that sign it. Only you or root may write to it.
+    #[arg(long, requires_all = ["client_key", "dicomweb_url"])]
+    client_cert: Option<PathBuf>,
+    /// PEM file with the private key of `--client-cert`. Only its owner may read it (mode
+    /// 0600 or stricter).
+    #[arg(long, requires = "client_cert")]
+    client_key: Option<PathBuf>,
     /// Limit of one search request (DIMSE: of association setup and of each wait for a
     /// message), and of each wait for data during a retrieve. A store fails when the server
     /// takes no data, or gives no answer after the last byte, for this long.
@@ -327,8 +335,23 @@ impl ServerArgs {
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
             allow_insecure_http: self.allow_insecure_http,
-            ca: self.ca_file.as_deref().map(ca_file).transpose()?,
+            ca: self
+                .ca_file
+                .as_deref()
+                .map(|p| public_file(p, "CA file"))
+                .transpose()?,
+            client_cert: self.client_cert()?,
         }))
+    }
+
+    fn client_cert(&self) -> Result<Option<ClientCert>, String> {
+        let (Some(cert), Some(key)) = (&self.client_cert, &self.client_key) else {
+            return Ok(None);
+        };
+        Ok(Some(ClientCert::new(
+            public_file(cert, "client certificate")?,
+            private_file(key, "client key")?.into_bytes(),
+        )))
     }
 
     /// The credentials of the flags, else of the environment.
@@ -409,14 +432,14 @@ fn private_file(p: &Path, what: &str) -> Result<String, String> {
     fs::read_to_string(p).map_err(err)
 }
 
-/// Reads a CA file that no other user can change.
-fn ca_file(p: &Path) -> Result<Vec<u8>, String> {
-    let err = |e: std::io::Error| format!("cannot read the CA file {}: {e}", p.display());
+/// Reads a file, such as a `CA file`, that no other user can change.
+fn public_file(p: &Path, what: &str) -> Result<Vec<u8>, String> {
+    let err = |e: std::io::Error| format!("cannot read the {what} {}: {e}", p.display());
     let m = fs::metadata(p).map_err(err)?;
     let me = nix::unistd::getuid().as_raw();
     if !m.is_file() || m.mode() & 0o022 != 0 || (m.uid() != me && m.uid() != 0) {
         return Err(format!(
-            "the CA file {} must be a regular file of yours or root's that no other user \
+            "the {what} {} must be a regular file of yours or root's that no other user \
              can write (chmod go-w)",
             p.display()
         ));
@@ -845,6 +868,54 @@ mod tests {
             .dicomweb(&Env::default())
             .expect_err("missing");
         assert!(e.contains("cannot read the CA file"), "{e}");
+    }
+
+    #[test]
+    fn the_client_key_must_be_private() {
+        let url = "--dicomweb-url=https://pacs.test/web";
+        let cert = secret(0o644);
+        let cert_flag = format!("--client-cert={}", cert.path().display());
+        let key = secret(0o600);
+        let key_flag = format!("--client-key={}", key.path().display());
+        let c = server(&[url, &cert_flag, &key_flag])
+            .dicomweb(&Env::default())
+            .expect("valid")
+            .expect("configured");
+        assert_eq!(
+            c.client_cert,
+            Some(ClientCert::new(b"s3cret\n".to_vec(), b"s3cret\n".to_vec()))
+        );
+
+        let shared = secret(0o640);
+        let flag = format!("--client-key={}", shared.path().display());
+        let e = server(&[url, &cert_flag, &flag])
+            .dicomweb(&Env::default())
+            .expect_err("readable key");
+        assert!(e.contains("client key") && e.contains("chmod 600"), "{e}");
+        let writable = secret(0o664);
+        let flag = format!("--client-cert={}", writable.path().display());
+        let e = server(&[url, &flag, &key_flag])
+            .dicomweb(&Env::default())
+            .expect_err("writable certificate");
+        assert!(
+            e.contains("client certificate") && e.contains("go-w"),
+            "{e}"
+        );
+
+        for args in [
+            &[url, "--client-cert=/c"][..],
+            &[url, "--client-key=/k"],
+            &[
+                "--dimse-host=pacs.test",
+                "--called-ae=PACS",
+                "--client-cert=/c",
+                "--client-key=/k",
+            ],
+        ] {
+            let mut all = vec!["dicomfs", "mount", "/m"];
+            all.extend_from_slice(args);
+            assert!(Cli::try_parse_from(all).is_err(), "{args:?}");
+        }
     }
 
     #[test]

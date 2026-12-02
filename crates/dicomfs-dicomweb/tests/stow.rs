@@ -31,6 +31,7 @@ fn config(url: &str) -> Config {
         max_listing_bytes: 64 * 1024,
         allow_insecure_http: false,
         ca: None,
+        client_cert: None,
     }
 }
 

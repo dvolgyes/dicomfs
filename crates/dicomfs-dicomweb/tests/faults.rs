@@ -23,6 +23,7 @@ fn config(server: &MockServer) -> Config {
         max_listing_bytes: 64 * 1024,
         allow_insecure_http: false,
         ca: None,
+        client_cert: None,
     }
 }
 
@@ -468,6 +469,7 @@ async fn transport_errors_leave_out_the_query() {
         max_listing_bytes: 1024,
         allow_insecure_http: false,
         ca: None,
+        client_cert: None,
     })
     .expect("loopback http is allowed");
     let mut q = StudyQuery::all(10);

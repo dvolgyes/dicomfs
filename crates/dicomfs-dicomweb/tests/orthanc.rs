@@ -15,6 +15,7 @@ async fn it_orthanc_meets_the_contract() {
         max_listing_bytes: 64 << 20,
         allow_insecure_http: false,
         ca: None,
+        client_cert: None,
     })
     .expect("loopback http is allowed");
     contract::run(&b, &Archive::standard(), contract::Fidelity::Bytes).await;
