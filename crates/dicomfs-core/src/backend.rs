@@ -1,4 +1,4 @@
-use std::{fmt, io, time::SystemTime};
+use std::{fmt, io, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWrite;
@@ -49,6 +49,9 @@ pub enum BackendError {
 /// Destination of fetched instance content.
 pub type Sink<'a> = dyn AsyncWrite + Send + Unpin + 'a;
 
+/// The complete content of an instance, shared without copying.
+pub type Blob = Arc<Vec<u8>>;
+
 /// Read access to a DICOM archive, independent of the network protocol.
 ///
 /// Implementations do not cache. Records with an invalid UID are skipped.
@@ -66,6 +69,15 @@ pub trait Backend: Send + Sync + fmt::Debug {
 
     /// Writes the complete DICOM Part 10 file of an instance to `sink` and returns its size.
     async fn fetch(&self, key: &InstanceKey, sink: &mut Sink<'_>) -> Result<u64, BackendError>;
+
+    /// The complete DICOM Part 10 file of an instance in one buffer. A cache returns the
+    /// buffer it holds, without a copy.
+    async fn blob(&self, key: &InstanceKey) -> Result<Blob, BackendError> {
+        let mut file = Vec::new();
+        self.fetch(key, &mut file).await?;
+        file.shrink_to_fit();
+        Ok(Arc::new(file))
+    }
 }
 
 /// Source of the current time. Injected so that tests control time.

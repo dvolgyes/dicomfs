@@ -218,6 +218,28 @@ fn the_size_is_known_after_the_first_open() {
 }
 
 #[test]
+fn changed_server_content_shows_when_the_cache_does_not_hold_it() {
+    let cache = Policy {
+        memory_max_item: 0,
+        ..Policy::default()
+    };
+    let Some(m) = mounted_with(100, cache) else {
+        return;
+    };
+    let key = first_key();
+    let p = m.file(&key);
+    let old = fs::read(&p).expect("read");
+    assert_eq!(fs::read(&p).expect("read"), old);
+    let mut new = old.clone();
+    *new.last_mut().expect("content") ^= 0xff;
+    let stored = new.clone();
+    m.backend.update(|a| {
+        a.insert(stored).expect("insert");
+    });
+    assert_eq!(fs::read(&p).expect("read"), new);
+}
+
+#[test]
 fn only_the_owner_can_read() {
     let Some(m) = mounted(100) else { return };
     let uid = nix::unistd::getuid().as_raw();

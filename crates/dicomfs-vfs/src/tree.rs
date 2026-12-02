@@ -5,8 +5,8 @@ use std::{
 };
 
 use dicomfs_core::{
-    Backend, BackendError, DateRange, Instance, InstanceKey, Patient, PatientQuery, Series, Sink,
-    Study, StudyQuery, Uid,
+    Backend, BackendError, Blob, DateRange, Instance, InstanceKey, Patient, PatientQuery, Series,
+    Sink, Study, StudyQuery, Uid,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
@@ -334,6 +334,17 @@ impl Tree {
             .await?
             .into_iter()
             .find(|e| e.name == name))
+    }
+
+    /// The content of a file node in one buffer. Instance content comes from the backend
+    /// without a copy.
+    pub async fn blob(&self, c: &Content) -> Result<Blob, BackendError> {
+        if let Content::Instance(k) = c {
+            return self.backend.blob(k).await;
+        }
+        let mut data = Vec::new();
+        self.content(c, &mut data).await?;
+        Ok(Arc::new(data))
     }
 
     /// Writes the content of a file node to `sink` and returns its size.

@@ -11,10 +11,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
+use dicomfs_core::Blob;
 use dicomfs_vfs::{Attr, Entry, Node};
 
 /// Inode number of the root directory.
@@ -25,6 +26,18 @@ pub(crate) const ROOT: u64 = 1;
 pub(crate) struct Seen<T> {
     pub(crate) at: Instant,
     pub(crate) value: T,
+}
+
+/// What the kernel can still hold of a file's content when the file is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pages {
+    /// The kernel knows another size, or none: its size and cached pages are wrong.
+    Stale,
+    /// The kernel knows the size, but cached pages can hold other bytes.
+    Sized,
+    /// The previous open served the same buffer, so cached pages hold these bytes. The weak
+    /// reference keeps the buffer's address from being reused while it is remembered.
+    Kept,
 }
 
 #[derive(Debug)]
@@ -43,6 +56,7 @@ struct Slot {
     node: Node,
     lookups: u64,
     size: Option<u64>,
+    served: Weak<Vec<u8>>,
     attr: Option<Seen<Attr>>,
     listing: Option<Seen<Arc<[Entry]>>>,
     idle: Option<u64>,
@@ -54,6 +68,7 @@ impl Slot {
             node,
             lookups: 0,
             size: None,
+            served: Weak::new(),
             attr: None,
             listing: None,
             idle: None,
@@ -88,6 +103,36 @@ impl Inodes {
     pub(crate) fn set_size(&mut self, ino: u64, size: u64) {
         if let Some(s) = self.slots.get_mut(&ino) {
             s.size = Some(size);
+        }
+    }
+
+    /// Records `data` as the content of an open of `ino` and returns what the kernel can still
+    /// hold of the content.
+    pub(crate) fn open(&mut self, ino: u64, data: &Blob) -> Pages {
+        let Some(s) = self.slots.get_mut(&ino) else {
+            return Pages::Stale;
+        };
+        let len = data.len() as u64;
+        let served = Arc::downgrade(data);
+        let pages = if s.size != Some(len) {
+            Pages::Stale
+        } else if Weak::ptr_eq(&s.served, &served) {
+            Pages::Kept
+        } else {
+            Pages::Sized
+        };
+        s.size = Some(len);
+        s.served = served;
+        pages
+    }
+
+    /// Records a read of `data` through the page cache of `ino`. Pages of a buffer other than
+    /// the last one served make all cached pages untrusted.
+    pub(crate) fn read(&mut self, ino: u64, data: &Blob) {
+        if let Some(s) = self.slots.get_mut(&ino)
+            && !std::ptr::eq(s.served.as_ptr(), Arc::as_ptr(data))
+        {
+            s.served = Weak::new();
         }
     }
 
@@ -278,6 +323,42 @@ mod tests {
         assert_eq!(t.size(a), Some(42));
         let b = t.ino(study(2));
         assert_eq!(t.size(b), None);
+    }
+
+    #[test]
+    fn pages_are_kept_only_for_the_buffer_of_the_last_open() {
+        let mut t = Inodes::new(10, TTL);
+        let a = t.lookup(study(1));
+        let first: Blob = Arc::new(vec![1, 2, 3]);
+        assert_eq!(t.open(a, &first), Pages::Stale);
+        assert_eq!(t.size(a), Some(3));
+        assert_eq!(t.open(a, &first), Pages::Kept);
+        let same_bytes: Blob = Arc::new(vec![1, 2, 3]);
+        assert_eq!(t.open(a, &same_bytes), Pages::Sized);
+        assert_eq!(t.open(a, &same_bytes), Pages::Kept);
+        drop(first);
+        let longer: Blob = Arc::new(vec![1, 2, 3, 4]);
+        assert_eq!(t.open(a, &longer), Pages::Stale);
+        t.set_size(a, 9);
+        assert_eq!(t.open(a, &longer), Pages::Stale);
+        let b = t.ino(study(2));
+        assert_eq!(t.open(b, &longer), Pages::Stale);
+        assert_eq!(t.open(999, &longer), Pages::Stale);
+    }
+
+    #[test]
+    fn a_read_of_an_older_buffer_makes_cached_pages_untrusted() {
+        let mut t = Inodes::new(10, TTL);
+        let a = t.lookup(study(1));
+        let old: Blob = Arc::new(vec![1, 2, 3]);
+        let new: Blob = Arc::new(vec![4, 5, 6]);
+        t.open(a, &old);
+        assert_eq!(t.open(a, &new), Pages::Sized);
+        t.read(a, &new);
+        assert_eq!(t.open(a, &new), Pages::Kept);
+        t.read(a, &old);
+        assert_eq!(t.open(a, &new), Pages::Sized);
+        t.read(999, &old);
     }
 
     #[test]

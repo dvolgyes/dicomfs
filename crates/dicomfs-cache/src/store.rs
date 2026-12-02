@@ -8,7 +8,7 @@ use std::{
 };
 
 use dicomfs_core::{
-    Instance, InstanceKey, Listing, Patient, PatientQuery, Series, Study, StudyQuery, Uid,
+    Blob, Instance, InstanceKey, Listing, Patient, PatientQuery, Series, Study, StudyQuery, Uid,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as Gate, OwnedMutexGuard};
@@ -30,7 +30,7 @@ pub(crate) enum Value {
     Studies(Arc<Listing<Study>>),
     Series(Arc<Vec<Series>>),
     Instances(Arc<Vec<Instance>>),
-    Content(Arc<[u8]>),
+    Content(Blob),
 }
 
 pub(crate) const OVERHEAD: u64 = 128;
@@ -55,7 +55,7 @@ impl Value {
             Key::Studies(_) => Value::Studies(Arc::new(serde_json::from_slice(&bytes).ok()?)),
             Key::Series(_) => Value::Series(Arc::new(serde_json::from_slice(&bytes).ok()?)),
             Key::Instances(..) => Value::Instances(Arc::new(serde_json::from_slice(&bytes).ok()?)),
-            Key::Content(_) => Value::Content(bytes.into()),
+            Key::Content(_) => Value::Content(Arc::new(bytes)),
         };
         Some(v)
     }
@@ -214,7 +214,7 @@ mod tests {
 
     fn content(n: usize) -> Entry {
         Entry {
-            value: Value::Content(Arc::from(vec![0; n])),
+            value: Value::Content(Arc::new(vec![0; n])),
             at: SystemTime::UNIX_EPOCH,
             version: 0,
         }

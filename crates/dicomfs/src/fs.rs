@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs_core::BackendError;
+use dicomfs_core::{BackendError, Blob};
 use dicomfs_vfs::{Attr, Entry, Kind, Node, Tree};
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -44,7 +44,7 @@ use tokio::runtime::Handle;
 
 use crate::{
     errno::{errno, refused},
-    inodes::{Inodes, ROOT, Seen},
+    inodes::{Inodes, Pages, ROOT, Seen},
     writes::Writes,
 };
 
@@ -92,7 +92,7 @@ struct State {
 #[derive(Debug, Clone)]
 enum Open {
     /// The content fetched at open.
-    Data(Arc<[u8]>),
+    Data(Blob),
     /// A file of `upload/`, through its spool. Writes with `append` go to the end.
     Upload { write: bool, append: bool },
 }
@@ -466,22 +466,22 @@ impl Filesystem for Fs {
         };
         let s = Arc::clone(&self.shared);
         self.spawn(async move {
-            let mut data = Vec::new();
-            if let Err(e) = s.tree.content(&content, &mut data).await {
-                return reply.error(Shared::failed("open", &e));
-            }
-            let len = data.len() as u64;
-            let (known, fh) = {
-                let mut st = s.state();
-                let known = st.inodes.size(ino.0) == Some(len);
-                st.inodes.set_size(ino.0, len);
-                (known, st.files.insert(Open::Data(Arc::from(data))))
+            let data = match s.tree.blob(&content).await {
+                Ok(d) => d,
+                Err(e) => return reply.error(Shared::failed("open", &e)),
             };
-            if known {
-                reply.opened(FileHandle(fh), FopenFlags::empty());
-            } else {
-                reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
-                s.invalidate(ino.0);
+            let (pages, fh) = {
+                let mut st = s.state();
+                let pages = st.inodes.open(ino.0, &data);
+                (pages, st.files.insert(Open::Data(data)))
+            };
+            match pages {
+                Pages::Kept => reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE),
+                Pages::Sized => reply.opened(FileHandle(fh), FopenFlags::empty()),
+                Pages::Stale => {
+                    reply.opened(FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
+                    s.invalidate(ino.0);
+                }
             }
         });
     }
@@ -497,7 +497,15 @@ impl Filesystem for Fs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let data = match self.handle(fh) {
+        let open = {
+            let mut st = self.shared.state();
+            let open = st.files.open.get(&fh.0).cloned();
+            if let Some(Open::Data(d)) = &open {
+                st.inodes.read(ino.0, d);
+            }
+            open
+        };
+        let data = match open {
             Some(Open::Data(d)) => d,
             Some(Open::Upload { .. }) => {
                 let Some(node) = self.node(ino) else {

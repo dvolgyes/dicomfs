@@ -86,6 +86,8 @@ target/release/dicomfs mount ~/pacs --dimse-host pacs.example --dimse-port 104 -
 - A file of unknown size shows size 0 until it is first opened.
   The open reads the full instance, and the real size shows after it.
   `cp`, `cat`, `tar` and `rsync` read the full content.
+- The memory cache and the kernel share instance content without a copy.
+  While the memory cache holds an instance, a new open keeps the pages that the kernel already holds for it.
 
 ### `query/`
 

@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use dicomfs_core::{
-    Backend, BackendError, BackendId, Clock, Instance, InstanceKey, Item, Listing, Patient,
+    Backend, BackendError, BackendId, Blob, Clock, Instance, InstanceKey, Item, Listing, Patient,
     PatientQuery, Series, Sink, Study, StudyQuery, Uid,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -170,15 +170,11 @@ impl CachedBackend {
         self.store.put(key.clone(), Entry { value, at, version });
     }
 
-    /// Writes the content of `key` from disk to `sink` and keeps it in memory, if disk
-    /// holds it, within the disk validity and under the current instance record.
-    async fn unshelve(&self, key: &Key, sink: &mut Sink<'_>) -> Result<Option<u64>, BackendError> {
-        let Some(disk) = &self.disk else {
-            return Ok(None);
-        };
-        let Some((meta, bytes)) = self.shelf(key).await else {
-            return Ok(None);
-        };
+    /// The content of `key` from disk, kept in memory, if disk holds it, within the disk
+    /// validity and under the current instance record.
+    async fn unshelve(&self, key: &Key) -> Option<Blob> {
+        let disk = self.disk.as_ref()?;
+        let (meta, bytes) = self.shelf(key).await?;
         let age = self.clock.now().duration_since(meta.at).unwrap_or_default();
         let record = match key {
             Key::Content(k) => self.record(k),
@@ -187,18 +183,16 @@ impl CachedBackend {
         let stale = record != 0 && meta.version != 0 && record != meta.version;
         if age >= disk.blob_ttl() || stale {
             self.discard(key).await;
-            return Ok(None);
+            return None;
         }
-        sink.write_all(&bytes).await?;
-        sink.flush().await?;
-        let n = bytes.len() as u64;
+        let blob = Arc::new(bytes);
         let entry = Entry {
-            value: Value::Content(bytes.into()),
+            value: Value::Content(Arc::clone(&blob)),
             at: meta.at,
             version: meta.version,
         };
         self.store.put(key.clone(), entry);
-        Ok(Some(n))
+        Some(blob)
     }
 
     /// The disk entry of `key`, if a disk tier holds a valid one.
@@ -314,14 +308,29 @@ impl CachedBackend {
         }
     }
 
-    /// Writes stored content of `key` to `sink` and returns its size, if stored.
-    async fn copy(&self, key: &Key, sink: &mut Sink<'_>) -> Result<Option<u64>, BackendError> {
-        let Some(Value::Content(c)) = self.fresh(key) else {
-            return Ok(None);
+    /// The content of `key` held in memory, if valid.
+    fn held(&self, key: &Key) -> Option<Blob> {
+        match self.fresh(key)? {
+            Value::Content(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Keeps content of `key` that the server returned, in memory and on disk.
+    async fn hold(&self, k: Key, key: &InstanceKey, blob: Blob) {
+        let value = Value::Content(blob);
+        let meta = Meta {
+            at: self.clock.now(),
+            version: self.record(key),
+            scope: None,
         };
-        sink.write_all(&c).await?;
-        sink.flush().await?;
-        Ok(Some(c.len() as u64))
+        let entry = Entry {
+            value: value.clone(),
+            at: meta.at,
+            version: meta.version,
+        };
+        self.store.put(k.clone(), entry);
+        self.keep(k, meta, value).await;
     }
 
     fn activity(&self) -> MutexGuard<'_, Activity> {
@@ -369,15 +378,15 @@ impl Backend for CachedBackend {
     /// then fetch one after another.
     async fn fetch(&self, key: &InstanceKey, sink: &mut Sink<'_>) -> Result<u64, BackendError> {
         let k = Key::Content(key.clone());
-        if let Some(n) = self.copy(&k, sink).await? {
-            return Ok(n);
+        if let Some(c) = self.held(&k) {
+            return write(&c, sink).await;
         }
         let _turn = self.store.turn(&k).await;
-        if let Some(n) = self.copy(&k, sink).await? {
-            return Ok(n);
+        if let Some(c) = self.held(&k) {
+            return write(&c, sink).await;
         }
-        if let Some(n) = self.unshelve(&k, sink).await? {
-            return Ok(n);
+        if let Some(c) = self.unshelve(&k).await {
+            return write(&c, sink).await;
         }
         let mut tee = Tee {
             sink,
@@ -385,23 +394,39 @@ impl Backend for CachedBackend {
             room: usize::try_from(self.store.room()).unwrap_or(usize::MAX),
         };
         let n = self.inner.fetch(key, &mut tee).await?;
-        if let Some(c) = tee.copy {
-            let value = Value::Content(c.into());
-            let meta = Meta {
-                at: self.clock.now(),
-                version: self.record(key),
-                scope: None,
-            };
-            let entry = Entry {
-                value: value.clone(),
-                at: meta.at,
-                version: meta.version,
-            };
-            self.store.put(k.clone(), entry);
-            self.keep(k, meta, value).await;
+        if let Some(mut c) = tee.copy {
+            c.shrink_to_fit();
+            self.hold(k, key, Arc::new(c)).await;
         }
         Ok(n)
     }
+
+    /// Content larger than the item limit is fetched for each call, and concurrent requests
+    /// for it then fetch one after another.
+    async fn blob(&self, key: &InstanceKey) -> Result<Blob, BackendError> {
+        let k = Key::Content(key.clone());
+        if let Some(c) = self.held(&k) {
+            return Ok(c);
+        }
+        let _turn = self.store.turn(&k).await;
+        if let Some(c) = self.held(&k) {
+            return Ok(c);
+        }
+        if let Some(c) = self.unshelve(&k).await {
+            return Ok(c);
+        }
+        let c = self.inner.blob(key).await?;
+        if c.len() as u64 <= self.store.room() {
+            self.hold(k, key, Arc::clone(&c)).await;
+        }
+        Ok(c)
+    }
+}
+
+async fn write(c: &[u8], sink: &mut Sink<'_>) -> Result<u64, BackendError> {
+    sink.write_all(c).await?;
+    sink.flush().await?;
+    Ok(c.len() as u64)
 }
 
 /// Writes through to a sink and keeps a copy while the copy fits in `room` bytes.
@@ -705,6 +730,53 @@ mod tests {
         });
         assert_eq!(r.fetch(&key).await, *a.content(&key).expect("content"));
         assert_eq!(r.fetch(&key).await, *a.content(&key).expect("content"));
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn held_content_is_shared_without_a_copy() {
+        let r = rig(Policy::default());
+        let a = Archive::standard();
+        let (k0, k1) = (a.keys().remove(0), a.keys().remove(1));
+        let first = r.cache.blob(&k0).await.expect("blob");
+        assert_eq!(*first, *a.content(&k0).expect("content"));
+        let again = r.cache.blob(&k0).await.expect("blob");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(r.fetch(&k0).await, *first);
+        let streamed = r.fetch(&k1).await;
+        let held = r.cache.blob(&k1).await.expect("blob");
+        assert_eq!(*held, streamed);
+        assert!(Arc::ptr_eq(&held, &r.cache.blob(&k1).await.expect("blob")));
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn content_above_the_item_limit_is_fetched_for_each_blob() {
+        let a = Archive::standard();
+        let key = a.keys().remove(0);
+        let size = a.content(&key).expect("content").len() as u64;
+        let r = rig(Policy {
+            memory_max_item: OVERHEAD + size - 1,
+            ..Policy::default()
+        });
+        let first = r.cache.blob(&key).await.expect("blob");
+        let again = r.cache.blob(&key).await.expect("blob");
+        assert_eq!(*first, *a.content(&key).expect("content"));
+        assert_eq!(*again, *first);
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert_eq!(r.fake.calls(Op::Fetch), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stored_instance_gets_a_new_blob() {
+        let r = rig(Policy::default());
+        let a = Archive::standard();
+        let key = a.keys().remove(0);
+        let first = r.cache.blob(&key).await.expect("blob");
+        let item = validate(std::io::Cursor::new(&first[..]), u64::MAX).expect("valid");
+        r.cache.stored(&item).await;
+        let again = r.cache.blob(&key).await.expect("blob");
+        assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(r.fake.calls(Op::Fetch), 2);
     }
 
