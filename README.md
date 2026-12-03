@@ -136,9 +136,7 @@ The mount, the cache and the upload spool contain protected health information.
 - Without `--verify-dcm-upload`, a file cut after its UIDs, for example by a killed writer, is sent, and some servers store it.
 - Ctrl-C does not stop a store that is running; it ends at success, failure or timeout.
 
-## Development and license
-
-[CONTRIBUTING.md](CONTRIBUTING.md) describes the tests, the pre-commit hooks and the release process.
+## License
 
 dicomfs is under the [BSD 3-Clause License](LICENSE).
 The binary includes third-party code under the licenses in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt); `dicomfs --license` prints both.
