@@ -63,3 +63,7 @@ unwrap_used = "warn"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 unsafe_code = "deny"
+
+[profile.dev]
+opt-level = 2
+debug = false
