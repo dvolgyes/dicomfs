@@ -105,9 +105,27 @@ scripts/build-static.sh
 
 ### Releases
 
-A tag `v<version>` starts the release workflow (`.github/workflows/release.yml`).
+```sh
+scripts/release.sh          # the next patch version, for example 0.1.0 -> 0.1.1
+scripts/release.sh 0.4.0    # or a given version
+git push origin main && git push origin v0.4.0
+```
+
+`scripts/release.sh` stops at the first error.
+It needs a clean working tree on the branch `main`, and docker for the integration tests.
+It does these steps:
+
+1. It runs the pre-commit hooks, which include clippy and the tests, and the integration tests.
+2. It sets the version in `Cargo.toml`, `Cargo.lock` and the badge of `README.md`.
+   The new version must follow the current one.
+3. It runs the pre-commit hooks again, and checks that `dicomfs --version` shows the new version.
+4. It commits the three files as "Release VERSION" and makes the annotated tag `vVERSION`.
+
+It does not push.
+The tag `v<version>` starts the release workflow (`.github/workflows/release.yml`) when it is pushed.
 The tag must be the version in `Cargo.toml`, else the workflow stops.
-The workflow publishes a GitHub release with these files, each with a SHA-256 sum:
+The workflow runs the CI workflow on the tagged commit, and publishes the release only when CI and all builds succeed.
+The GitHub release has these files, each with a SHA-256 sum:
 
 - `dicomfs-v<version>-x86_64-linux-musl.tar.gz` and `dicomfs-v<version>-aarch64-linux-musl.tar.gz`: the static binary, `README.md` and the license files.
 - `dicomfs-v<version>-src.tar.gz`: the files of the tagged commit.
