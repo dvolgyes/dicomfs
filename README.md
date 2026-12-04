@@ -6,7 +6,7 @@
   <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Version: 0.1.2" src="https://img.shields.io/badge/version-0.1.2-orange.svg" /></a>
   <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-yellow.svg" /></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-green.svg" /></a>
+  <a href="https://github.com/dvolgyes/dicomfs/blob/main/LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-green.svg" /></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust: >=1.95" src="https://img.shields.io/badge/rust-%3E=1.95-blue.svg" /></a>
   <a href="https://github.com/libfuse/libfuse"><img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux-lightgrey.svg" /></a>
 </p>
@@ -17,12 +17,15 @@ It speaks DICOMweb or DIMSE, and it can also store files that you copy into the 
 
 ## Install
 
-Download a static binary for x86_64 or aarch64 from the [releases](https://github.com/dvolgyes/dicomfs/releases), or build it with Rust 1.95 or newer:
+Install dicomfs from PyPI or crates.io:
 
 ```sh
-cargo build --release    # target/release/dicomfs
+uv tool install dicomfs    # or: pipx install dicomfs
+cargo install dicomfs      # builds it with Rust 1.95 or newer
 ```
 
+The PyPI package holds only a static binary for Linux on x86_64 or aarch64, with no Python code.
+The [releases](https://github.com/dvolgyes/dicomfs/releases) have the same binaries as archives.
 dicomfs needs `/dev/fuse` and `fusermount3` (the package `fuse3` on most distributions).
 
 ## Use
@@ -96,7 +99,7 @@ cp scan/*.dcm ~/pacs/upload/batch1/
 | `EIO` | The server refused the file, or was not available |
 
 Outside `upload/`, every change fails with `EROFS`.
-The design is in [docs/design/upload.md](docs/design/upload.md).
+The design is in [docs/design/upload.md](https://github.com/dvolgyes/dicomfs/blob/main/docs/design/upload.md).
 
 ## Freshness
 
@@ -138,5 +141,5 @@ The mount, the cache and the upload spool contain protected health information.
 
 ## License
 
-dicomfs is under the [BSD 3-Clause License](LICENSE).
-The binary includes third-party code under the licenses in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt); `dicomfs --license` prints both.
+dicomfs is under the [BSD 3-Clause License](https://github.com/dvolgyes/dicomfs/blob/main/LICENSE).
+The binary includes third-party code under the licenses in [THIRD-PARTY-NOTICES.txt](https://github.com/dvolgyes/dicomfs/blob/main/THIRD-PARTY-NOTICES.txt); `dicomfs --license` prints both.

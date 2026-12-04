@@ -3037,7 +3037,7 @@ The Rust standard library is dual-licensed under the Apache License 2.0 and the 
 dicomfs uses it under the MIT license below.
 Some of its parts have other permissive licenses.
 Their notices are in share/doc/rust/COPYRIGHT-library.html of the Rust 1.100.1 toolchain.
-The release archive of dicomfs includes that file as rust-std-COPYRIGHT-library.html.
+The release archive and the Python wheel of dicomfs include that file as rust-std-COPYRIGHT-library.html.
 
 MIT License
 

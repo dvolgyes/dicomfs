@@ -35,9 +35,9 @@ fn main() -> ExitCode {
     }
 }
 
-const LICENSE: &str = include_str!("../../../LICENSE");
+const LICENSE: &str = include_str!("../LICENSE");
 /// Written by `scripts/third-party-notices.sh`.
-const NOTICES: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+const NOTICES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     if cli.license {

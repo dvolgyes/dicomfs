@@ -48,6 +48,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - name: Build and package
+        id: package
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -58,10 +59,27 @@ jobs:
           cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "dist/$name/rust-std-COPYRIGHT-library.html"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
+        with:
+          enable-cache: false
+      - name: Build and install the wheel
+        env:
+          NAME: ${{ steps.package.outputs.name }}
+        run: |
+          wheel=$(scripts/build-wheel.py "dist/$NAME" -o wheels)
+          uv venv --no-project "$RUNNER_TEMP/venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install "$wheel"
+          "$RUNNER_TEMP/venv/bin/dicomfs" --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dicomfs-${{ matrix.arch }}
           path: dist/*.tar.gz*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: wheel-${{ matrix.arch }}
+          path: wheels/*.whl
           if-no-files-found: error
 
   source:
@@ -95,6 +113,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
+          pattern: dicomfs-*
           path: dist
           merge-multiple: true
       - name: Create the release
@@ -106,3 +125,42 @@ jobs:
             *-*) flags+=(--prerelease) ;;
           esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" dist/*
+
+  pypi:
+    name: Publish the wheels to PyPI
+    needs: release
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/dicomfs/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: wheel-*
+          path: wheels
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: wheels
+
+  crates:
+    name: Publish the crate to crates.io
+    needs: release
+    runs-on: ubuntu-24.04
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/dicomfs
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9  # v1.0.6
+        id: auth
+      - run: cargo publish -p dicomfs --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

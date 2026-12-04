@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "FUSE filesystem that shows the content of a DICOM server."
+readme = "../../README.md"
+repository = "https://github.com/dvolgyes/dicomfs"
 license.workspace = true
-publish.workspace = true
+keywords = ["dicom", "dicomweb", "filesystem", "fuse", "medical-imaging"]
+categories = ["command-line-utilities", "filesystem", "science"]
+include = ["/src/**/*.rs", "/LICENSE", "/THIRD-PARTY-NOTICES.txt"]
+publish = ["crates-io"]
 
 [features]
 fake = []

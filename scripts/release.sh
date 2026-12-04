@@ -3,7 +3,8 @@
 # Prepares the release VERSION, by default the next patch version. It runs the pre-commit
 # hooks and the integration tests, sets VERSION in Cargo.toml, Cargo.lock and README.md,
 # runs the hooks again, commits the three files and makes the tag vVERSION. It does not
-# push. It stops at the first error. Needs a clean working tree on the branch main, docker,
+# push. Pre-releases are -alpha.N, -beta.N or -rc.N, which PyPI orders the same way.
+# It stops at the first error. Needs a clean working tree on the branch main, docker,
 # cargo-nextest and uvx.
 set -euo pipefail
 if [ $# -gt 1 ]; then
@@ -19,7 +20,7 @@ step() {
 }
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
-semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'
 hooks=(uvx pre-commit@4.7.0 run --all-files)
 
 branch=$(git symbolic-ref --short HEAD)
@@ -36,7 +37,7 @@ elif [ -n "$pre" ]; then
 else
 	new=$major.$minor.$((patch + 1))
 fi
-[[ $new =~ $semver ]] || die "'$new' is not a version MAJOR.MINOR.PATCH[-PRE]"
+[[ $new =~ $semver ]] || die "'$new' is not a version MAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N]"
 old=("$major" "$minor" "$patch")
 next=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
 order=0

@@ -14,7 +14,14 @@ awslc=$(cargo metadata --format-version 1 --frozen |
 	jq -r '.packages[] | select(.name == "aws-lc-sys") | "\(.version) \(.manifest_path)"')
 tmp=$(mktemp)
 trap 'rm -f "$tmp" "$tmp.crates"' EXIT
-cargo about generate --frozen -m crates/dicomfs/Cargo.toml about.hbs -o "$tmp.crates"
+cargo about generate --frozen -m crates/dicomfs/Cargo.toml --format json |
+	jq -r '.licenses[]
+		| .used_by |= map(select(.crate.source != null))
+		| select(.used_by != [])
+		| "================================================================================",
+			"\(.name) (\(.id)), used by:",
+			(.used_by[] | "- \(.crate.name) \(.crate.version)"),
+			"", .text, ""' >"$tmp.crates"
 
 rule() {
 	printf '\n================================================================================\n'
@@ -43,7 +50,7 @@ rule() {
 	echo "dicomfs uses it under the MIT license below."
 	echo "Some of its parts have other permissive licenses."
 	echo "Their notices are in share/doc/rust/COPYRIGHT-library.html of the Rust $rust toolchain."
-	echo "The release archive of dicomfs includes that file as rust-std-COPYRIGHT-library.html."
+	echo "The release archive and the Python wheel of dicomfs include that file as rust-std-COPYRIGHT-library.html."
 	echo
 	sed 's|^Copyright (c) <year> <copyright holders>$|Copyright (c) The Rust Project Developers (see https://thanks.rust-lang.org)|' \
 		"$docs/licenses/MIT.txt"
