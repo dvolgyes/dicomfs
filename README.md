@@ -3,7 +3,7 @@
 <p>
   <a href="https://github.com/dvolgyes/dicomfs/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dvolgyes/dicomfs/actions/workflows/ci.yml/badge.svg" /></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Version: 0.1.2" src="https://img.shields.io/badge/version-0.1.2-orange.svg" /></a>
+  <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Version: 0.1.3" src="https://img.shields.io/badge/version-0.1.3-orange.svg" /></a>
   <a href="https://github.com/dvolgyes/dicomfs/releases"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-yellow.svg" /></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://github.com/dvolgyes/dicomfs/blob/main/LICENSE"><img alt="License: BSD-3-Clause" src="https://img.shields.io/badge/license-BSD--3--Clause-green.svg" /></a>
