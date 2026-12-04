@@ -15,8 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dicomfs_core::Blob;
-use dicomfs_vfs::{Attr, Entry, Node};
+use crate::domain::Blob;
+use crate::vfs::{Attr, Entry, Node};
 
 /// Inode number of the root directory.
 pub(crate) const ROOT: u64 = 1;
@@ -254,8 +254,8 @@ impl Inodes {
 mod tests {
     use std::time::SystemTime;
 
-    use dicomfs_core::Uid;
-    use dicomfs_vfs::Kind;
+    use crate::domain::Uid;
+    use crate::vfs::Kind;
 
     use super::*;
 
@@ -263,7 +263,7 @@ mod tests {
 
     fn study(n: u32) -> Node {
         let uid = Uid::parse(&format!("2.25.{n}")).expect("valid UID");
-        Node::Study(dicomfs_vfs::Anchor::Uid, uid)
+        Node::Study(crate::vfs::Anchor::Uid, uid)
     }
 
     fn file(size: Option<u64>) -> Attr {

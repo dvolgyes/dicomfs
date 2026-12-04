@@ -7,11 +7,11 @@ use std::{
     task::{Context, Poll},
 };
 
-use async_trait::async_trait;
-use dicomfs_core::{
+use crate::domain::{
     Backend, BackendError, BackendId, Instance, InstanceKey, Listing, Patient, PatientQuery,
     Series, Sink, Study, StudyQuery, Uid,
 };
+use async_trait::async_trait;
 use tokio::io::AsyncWrite;
 
 /// A backend whose instances fail with [`BackendError::TooLarge`] above `max` bytes. At most

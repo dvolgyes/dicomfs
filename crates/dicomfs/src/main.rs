@@ -6,10 +6,10 @@ use std::{error::Error, io::Write, process::ExitCode, sync::Arc, time::SystemTim
 
 use clap::Parser;
 use dicomfs::Settings;
-use dicomfs_core::{Backend, SystemClock, Upload};
-use dicomfs_dicomweb::DicomWeb;
-use dicomfs_dimse::{ConfigError, Dimse};
-use dicomfs_vfs::Options;
+use dicomfs::dicomweb::DicomWeb;
+use dicomfs::dimse::{ConfigError, Dimse};
+use dicomfs::domain::{Backend, SystemClock, Upload};
+use dicomfs::vfs::Options;
 use jiff::{ZonedDateTime, tz::TimeZone};
 use tokio::{
     runtime::Runtime,
@@ -50,7 +50,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let args = match cli.command.ok_or("give a command; see --help")? {
         Command::Mount(args) => *args,
         Command::Cache(CacheCommand::Clear { disk_cache }) => {
-            dicomfs_cache::clear(&disk_cache)?;
+            dicomfs::cache::clear(&disk_cache)?;
             tracing::info!(at = %disk_cache.display(), "disk cache cleared");
             return Ok(());
         }
@@ -133,7 +133,7 @@ fn backend(args: &MountArgs, rt: &Runtime) -> Result<Server, Box<dyn Error>> {
 
 #[cfg(feature = "fake")]
 fn fake(args: &MountArgs) -> Result<Server, Box<dyn Error>> {
-    use dicomfs_testkit::{Archive, FakeBackend};
+    use dicomfs::testkit::{Archive, FakeBackend};
     if args.fake {
         let b = Arc::new(FakeBackend::new(Archive::standard()));
         return Ok((b.clone(), b));

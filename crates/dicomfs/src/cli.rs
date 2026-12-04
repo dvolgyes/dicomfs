@@ -11,11 +11,11 @@ use std::{
 };
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use dicomfs::dicomweb::{Auth, Config};
+use dicomfs::dimse::Identity;
+use dicomfs::domain::{ClientCert, Upload};
+use dicomfs::vfs::yaml::{Bulk, Yaml};
 use dicomfs::{DiskOptions, Policy, Uploading};
-use dicomfs_core::{ClientCert, Upload};
-use dicomfs_dicomweb::{Auth, Config};
-use dicomfs_dimse::Identity;
-use dicomfs_vfs::yaml::{Bulk, Yaml};
 use jiff::{Span, SpanRelativeTo, tz::TimeZone};
 use reqwest::Url;
 
@@ -426,26 +426,26 @@ impl ServerArgs {
     }
 
     /// The DIMSE settings, or `None` without a host.
-    pub(crate) fn dimse(&self, env: &Env) -> Result<Option<dicomfs_dimse::Config>, String> {
+    pub(crate) fn dimse(&self, env: &Env) -> Result<Option<dicomfs::dimse::Config>, String> {
         let Some(host) = self.dimse_host.clone() else {
             return Ok(None);
         };
         let tls = if self.dimse_tls {
-            Some(dicomfs_dimse::Tls {
+            Some(dicomfs::dimse::Tls {
                 ca: self.ca()?,
                 client_cert: self.client_cert()?,
             })
         } else {
             None
         };
-        Ok(Some(dicomfs_dimse::Config {
+        Ok(Some(dicomfs::dimse::Config {
             host,
             port: self.dimse_port,
             called: self.called_ae.clone().unwrap_or_default(),
             calling: self.calling_ae.clone(),
             timeout: self.request_timeout,
             max_listing_bytes: self.max_listing_bytes,
-            keep: dicomfs_dimse::KEEP,
+            keep: dicomfs::dimse::KEEP,
             tls,
             identity: self.identity(env)?,
             allow_insecure: self.allow_insecure_dimse,
@@ -668,8 +668,8 @@ mod tests {
 
     #[test]
     fn the_spool_is_in_the_runtime_directory_unless_given() {
-        let to: Arc<dyn Upload> = Arc::new(dicomfs_testkit::FakeBackend::new(
-            dicomfs_testkit::Archive::standard(),
+        let to: Arc<dyn Upload> = Arc::new(dicomfs::testkit::FakeBackend::new(
+            dicomfs::testkit::Archive::standard(),
         ));
         let run = Some(OsString::from("/run/user/7"));
         let u = mount(&["--upload"]).uploading;
@@ -1007,7 +1007,7 @@ mod tests {
         .expect("valid")
         .expect("configured")
         .tls;
-        let want = dicomfs_dimse::Tls {
+        let want = dicomfs::dimse::Tls {
             ca: Some(b"s3cret\n".to_vec()),
             client_cert: Some(ClientCert::new(b"s3cret\n".to_vec(), b"s3cret\n".to_vec())),
         };
@@ -1017,7 +1017,7 @@ mod tests {
             .expect("valid")
             .expect("configured")
             .tls;
-        assert_eq!(tls, Some(dicomfs_dimse::Tls::default()));
+        assert_eq!(tls, Some(dicomfs::dimse::Tls::default()));
 
         let shared = secret(0o640);
         let flag = format!("--client-key={}", shared.path().display());

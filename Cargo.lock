@@ -595,143 +595,48 @@ name = "dicomfs"
 version = "0.1.2"
 dependencies = [
  "async-trait",
- "clap",
- "dicom-dictionary-std",
- "dicomfs-cache",
- "dicomfs-core",
- "dicomfs-dicomweb",
- "dicomfs-dimse",
- "dicomfs-testkit",
- "dicomfs-vfs",
- "fuser",
- "jiff",
- "nix",
- "reqwest",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "dicomfs-cache"
-version = "0.1.2"
-dependencies = [
- "async-trait",
- "dicom-core",
- "dicom-dictionary-std",
- "dicom-object",
- "dicomfs-core",
- "dicomfs-testkit",
- "nix",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "dicomfs-core"
-version = "0.1.2"
-dependencies = [
- "async-trait",
- "dicom-core",
- "dicom-dictionary-std",
- "dicom-object",
- "dicom-parser",
- "dicom-transfer-syntax-registry",
- "dicomfs-testkit",
- "jiff",
- "proptest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "dicomfs-dicomweb"
-version = "0.1.2"
-dependencies = [
- "async-trait",
  "base64 0.23.1",
+ "clap",
  "dicom-core",
  "dicom-dictionary-std",
  "dicom-json",
  "dicom-object",
- "dicomfs-core",
- "dicomfs-testkit",
+ "dicom-parser",
+ "dicom-transfer-syntax-registry",
+ "dicom-ul",
+ "dicomfs",
+ "dicomfs-harness",
+ "fuser",
  "futures-util",
  "jiff",
  "memchr",
+ "nix",
  "proptest",
  "rcgen",
  "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
  "serde_json",
+ "serde_norway",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
  "wiremock",
 ]
 
 [[package]]
-name = "dicomfs-dimse"
+name = "dicomfs-harness"
 version = "0.1.2"
 dependencies = [
- "async-trait",
- "dicom-core",
- "dicom-dictionary-std",
- "dicom-object",
- "dicom-transfer-syntax-registry",
- "dicom-ul",
- "dicomfs-core",
- "dicomfs-dicomweb",
- "dicomfs-testkit",
- "jiff",
- "rcgen",
- "rustls",
- "rustls-platform-verifier",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "dicomfs-testkit"
-version = "0.1.2"
-dependencies = [
- "async-trait",
- "dicom-core",
- "dicom-dictionary-std",
- "dicom-object",
- "dicomfs-core",
- "jiff",
  "rcgen",
  "reqwest",
  "serde_json",
  "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "dicomfs-vfs"
-version = "0.1.2"
-dependencies = [
- "base64 0.23.1",
- "dicom-core",
- "dicom-dictionary-std",
- "dicom-object",
- "dicomfs-core",
- "dicomfs-testkit",
- "jiff",
- "proptest",
- "serde_norway",
- "sha2",
- "thiserror",
  "tokio",
 ]
 

@@ -26,9 +26,10 @@ use std::{
 };
 
 use common::{dicomweb, dimse, settings};
+use dicomfs::domain::{Backend, InstanceKey, Upload, identify};
+use dicomfs::testkit::{contract::same_data_set, fixture};
 use dicomfs::{Settings, Uploading};
-use dicomfs_core::{Backend, InstanceKey, Upload, identify};
-use dicomfs_testkit::{contract::same_data_set, fixture, orthanc::Orthanc};
+use dicomfs_harness::orthanc::Orthanc;
 use tokio::{runtime::Runtime, task::JoinSet};
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -280,7 +281,7 @@ impl<B: Backend + Upload + 'static> Bench<B> {
         };
         let base = settings(Some(upload));
         let s = Settings {
-            tree: dicomfs_vfs::Options {
+            tree: dicomfs::vfs::Options {
                 limit: usize::try_from(self.load.files).expect("file count") + 10,
                 ..base.tree
             },

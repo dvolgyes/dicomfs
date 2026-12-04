@@ -35,7 +35,7 @@ These decisions come from the user (2026-12-02):
 
 ### Namespace
 
-`dicomfs-vfs::upload::Uploads` holds the entries in an arena with stable ids.
+`dicomfs::vfs::upload::Uploads` holds the entries in an arena with stable ids.
 An entry has a parent, a name, and a kind: a directory with its children, or a file.
 A file holds a generation number, its stored instance with the time of the store, and flags for "changed" and "being stored".
 The generation increments at each write, truncate and store start.
@@ -81,7 +81,7 @@ The result of a store applies only when the entry is still present and its gener
 
 dicomfs reads the spool before any request, within `--upload-max-bytes`, in one of two depths.
 
-By default, `dicomfs_core::identify` reads only the identity of the file.
+By default, `dicomfs::domain::identify` reads only the identity of the file.
 It needs these properties:
 
 - the preamble and `DICM`, and a file meta group that parses, with a transfer syntax that dicomfs can read;
@@ -91,7 +91,7 @@ It needs these properties:
 It does not read the data set after the Series Instance UID.
 So a file that is cut or damaged after its UIDs goes to the server, and the server decides.
 
-With `--verify-dcm-upload`, `dicomfs_core::validate` also needs these properties:
+With `--verify-dcm-upload`, `dicomfs::domain::validate` also needs these properties:
 
 - a data set that parses to the end, with no bytes after it, nested sequences and encapsulated pixel data included;
 - meta `MediaStorageSOPClassUID` and `MediaStorageSOPInstanceUID` equal to the values in the data set.
@@ -101,7 +101,7 @@ The values are untrusted: dicomfs uses them only as UIDs and cache keys.
 
 ### The `Upload` trait
 
-`dicomfs-core` defines `Upload::store(file, item) -> Result<Receipt, UploadError>`.
+The `dicomfs::domain` module defines `Upload::store(file, item) -> Result<Receipt, UploadError>`.
 `Backend` stays read-only; `DicomWeb`, `Dimse` and `FakeBackend` implement both traits.
 
 | `UploadError` | errno |

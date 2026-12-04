@@ -24,9 +24,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use dicomfs_cache::CachedBackend;
-use dicomfs_core::{Item, Upload, identify, validate};
-use dicomfs_vfs::{Node, Tree};
+use crate::cache::CachedBackend;
+use crate::domain::{Item, Upload, identify, validate};
+use crate::vfs::{Node, Tree};
 use fuser::Errno;
 use tokio::{
     io::{AsyncSeekExt, BufReader},

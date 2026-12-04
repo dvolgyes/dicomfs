@@ -5,12 +5,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use dicomfs::dicomweb::DicomWeb;
+use dicomfs::dimse::Dimse;
+use dicomfs::domain::SystemClock;
+use dicomfs::vfs::Options;
 use dicomfs::{Policy, Settings, Uploading};
-use dicomfs_core::SystemClock;
-use dicomfs_dicomweb::DicomWeb;
-use dicomfs_dimse::Dimse;
-use dicomfs_testkit::orthanc::{self, Orthanc};
-use dicomfs_vfs::Options;
+use dicomfs_harness::orthanc::{self, Orthanc};
 use jiff::tz::TimeZone;
 
 pub(crate) fn settings(upload: Option<Uploading>) -> Settings {
@@ -34,7 +34,7 @@ pub(crate) fn settings(upload: Option<Uploading>) -> Settings {
 }
 
 pub(crate) fn dicomweb(server: &Orthanc) -> Arc<DicomWeb> {
-    let backend = DicomWeb::new(dicomfs_dicomweb::Config {
+    let backend = DicomWeb::new(dicomfs::dicomweb::Config {
         url: server.dicomweb().parse().expect("URL"),
         auth: None,
         timeout: Duration::from_secs(30),
@@ -49,14 +49,14 @@ pub(crate) fn dicomweb(server: &Orthanc) -> Arc<DicomWeb> {
 
 pub(crate) fn dimse(server: &Orthanc) -> Arc<Dimse> {
     let (host, port) = server.dimse();
-    let backend = Dimse::new(dicomfs_dimse::Config {
+    let backend = Dimse::new(dicomfs::dimse::Config {
         host,
         port,
         called: orthanc::AE_TITLE.into(),
         calling: "DICOMFS".into(),
         timeout: Duration::from_secs(30),
         max_listing_bytes: 64 << 20,
-        keep: dicomfs_dimse::KEEP,
+        keep: dicomfs::dimse::KEEP,
         tls: None,
         identity: None,
         allow_insecure: false,

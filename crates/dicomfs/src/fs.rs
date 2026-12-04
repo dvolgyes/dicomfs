@@ -35,9 +35,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs_cache::CachedBackend;
-use dicomfs_core::{BackendError, Blob, InstanceKey};
-use dicomfs_vfs::{Attr, Entry, Kind, Node, Tree};
+use crate::cache::CachedBackend;
+use crate::domain::{BackendError, Blob, InstanceKey};
+use crate::vfs::{Attr, Entry, Kind, Node, Tree};
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
     INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenAccMode, OpenFlags, Owner,

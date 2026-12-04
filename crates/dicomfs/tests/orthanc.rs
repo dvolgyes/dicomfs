@@ -19,11 +19,9 @@ use std::{
 use common::{dicomweb, dimse, settings};
 use dicom_dictionary_std::uids;
 use dicomfs::Uploading;
-use dicomfs_core::{Backend, Upload, validate};
-use dicomfs_testkit::{
-    Archive,
-    contract::same_data_set,
-    fixture,
+use dicomfs::domain::{Backend, Upload, validate};
+use dicomfs::testkit::{Archive, contract::same_data_set, fixture};
+use dicomfs_harness::{
     orthanc::{AE_TITLE, Options, Orthanc, Pki},
     proxy::Proxy,
     pynetdicom::{self, Expect, Pynetdicom},

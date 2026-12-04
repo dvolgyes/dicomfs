@@ -2,8 +2,8 @@
 
 use std::io;
 
-use dicomfs_core::{BackendError, Invalid, UploadError};
-use dicomfs_vfs::upload;
+use crate::domain::{BackendError, Invalid, UploadError};
+use crate::vfs::upload;
 use fuser::Errno;
 
 pub(crate) fn errno(e: &BackendError) -> Errno {

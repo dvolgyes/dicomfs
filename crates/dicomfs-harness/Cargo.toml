@@ -1,0 +1,18 @@
+[package]
+name = "dicomfs-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Reference DICOM servers in Docker for the dicomfs integration tests."
+license.workspace = true
+publish = false
+
+[dependencies]
+rcgen.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

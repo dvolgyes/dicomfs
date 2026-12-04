@@ -20,12 +20,7 @@ dicom-object = "0.10.1"
 dicom-parser = "0.10.1"
 dicom-transfer-syntax-registry = { version = "0.10.1", default-features = false }
 dicom-ul = { version = "0.10.1", features = ["async"] }
-dicomfs-cache = { path = "crates/dicomfs-cache" }
-dicomfs-core = { path = "crates/dicomfs-core" }
-dicomfs-dicomweb = { path = "crates/dicomfs-dicomweb" }
-dicomfs-dimse = { path = "crates/dicomfs-dimse" }
-dicomfs-testkit = { path = "crates/dicomfs-testkit" }
-dicomfs-vfs = { path = "crates/dicomfs-vfs" }
+dicomfs-harness = { path = "crates/dicomfs-harness" }
 fuser = "0.19.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 jiff = "1.1.0"

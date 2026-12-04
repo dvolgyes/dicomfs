@@ -15,13 +15,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use dicomfs::{DiskOptions, Mount, Policy, Settings, Uploading};
-use dicomfs_core::{BackendError, InstanceKey, UploadError};
-use dicomfs_testkit::{Archive, FakeBackend, FakeClock, Op, fixture};
-use dicomfs_vfs::{
+use dicomfs::domain::{BackendError, InstanceKey, UploadError};
+use dicomfs::testkit::{Archive, FakeBackend, FakeClock, Op, fixture};
+use dicomfs::vfs::{
     Options, TRUNCATED,
     yaml::{Bulk, Yaml},
 };
+use dicomfs::{DiskOptions, Mount, Policy, Settings, Uploading};
 use jiff::tz::TimeZone;
 use nix::errno::Errno;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

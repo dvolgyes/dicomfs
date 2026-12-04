@@ -8,30 +8,60 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-fake = ["dep:dicomfs-testkit"]
+fake = []
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 clap = { workspace = true, features = ["derive"] }
-dicomfs-cache.workspace = true
-dicomfs-core.workspace = true
-dicomfs-dicomweb.workspace = true
-dicomfs-dimse.workspace = true
-dicomfs-testkit = { workspace = true, optional = true }
-dicomfs-vfs.workspace = true
+dicom-core.workspace = true
+dicom-dictionary-std.workspace = true
+dicom-json.workspace = true
+dicom-object.workspace = true
+dicom-parser.workspace = true
+dicom-transfer-syntax-registry.workspace = true
+dicom-ul = { workspace = true, features = ["async-tls"] }
 fuser.workspace = true
-jiff.workspace = true
-nix = { workspace = true, features = ["user"] }
+futures-util.workspace = true
+jiff = { workspace = true, features = ["serde"] }
+memchr.workspace = true
+nix = { workspace = true, features = ["fs", "user"] }
 reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "signal", "sync"] }
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
+[dependencies.tokio]
+workspace = true
+features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+]
+
 [dev-dependencies]
-dicom-dictionary-std.workspace = true
-dicomfs-testkit = { workspace = true, features = ["orthanc"] }
-nix = { workspace = true, features = ["fs", "signal"] }
+dicomfs = { path = ".", features = ["fake"] }
+dicomfs-harness.workspace = true
+nix = { workspace = true, features = ["signal"] }
+proptest.workspace = true
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

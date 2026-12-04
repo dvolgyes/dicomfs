@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
-use dicomfs_cache::{CachedBackend, Disk, DiskOptions, Policy};
-use dicomfs_core::{Backend, Clock};
-use dicomfs_vfs::{Options, Tree};
+use crate::cache::{CachedBackend, Disk, DiskOptions, Policy};
+use crate::domain::{Backend, Clock};
+use crate::vfs::{Options, Tree};
 use fuser::{Config, MountOption, Session, SessionUnmounter};
 use tokio::{runtime::Handle, sync::oneshot};
 
